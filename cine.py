@@ -1,29 +1,44 @@
 #!/usr/bin/env python3
 """
-cine.py - lirik sinematik bergaya kode, 5 tipografi.
+cine.py - lirik sinematik di dalam tampilan VS Code (7 bahasa, 7 tema).
 
-Lirik TIDAK dibungkus kode asli. Lirik-nya sendiri yang diubah bentuknya
-(huruf kapital, pemisah . :: => ||, kurung, dll) jadi mirip sintaks bahasanya.
-Baris yang diawali "=" di lyrics.txt tetap ditampilkan apa adanya.
+Lirik diketik langsung di editor VS Code tiruan lengkap: title bar, activity bar,
+Explorer, tab, breadcrumbs, nomor baris, git gutter, bracket pair colorizer,
+Error Lens, minimap, terminal, status bar.
+Kamera selalu terkunci di tengah teks yang sedang diketik; objek interface VS Code
+bergerak 3D condong ke belakang dan miring kiri/kanan sehingga bagian atas interface
+dan baris-baris lirik sebelumnya terlihat jelas dalam perspektif 3D.
 
-  ./cine.py -typ 1      # JavaScript   (neon, kursor blok merah)
-  ./cine.py -typ 2      # Rust         (karat, lifetime, kursor garis bawah)
-  ./cine.py -typ 3      # Haskell      (ungu, ligatur λ → ⇒ ≠)
-  ./cine.py -typ 4      # SQL          (terminal hijau + scanline CRT)
-  ./cine.py -typ 5      # Lisp         (kurung pelangi)
+  ./cine.py -T 1      # JavaScript  | Dark+
+  ./cine.py -T 2      # Rust        | One Dark Pro
+  ./cine.py -T 3      # Haskell     | Dracula
+  ./cine.py -T 4      # SQL         | Monokai
+  ./cine.py -T 5      # Lisp        | Tokyo Night
+  ./cine.py -T 6      # Elixir      | SynthWave '84
+  ./cine.py -T 7      # Assembly    | Gruvbox
+
+  -l lirik.txt   file lirik   (default: lirik.txt / lyrics.txt di folder skrip)
+  -m musik.mp3   file musik   (default: audio pertama di folder skrip)
+  -T / -typ      pilih bahasa + tema (1-7)
+  -R / --ratio   landscape (16:9) atau portrait (9:16)
+
+Format lirik.txt (LRC, timestamp per BARIS dan/atau per KATA):
+  [00:12.50] aku masih mencintaimu
+  [00:16.00] <00:16.00>aku <00:16.40>masih <00:16.90>mencintaimu <00:17.80>
+  [00:20.00] = foo.bar(1)
+  Baris tanpa timestamp ikut otomatis (3 detik setelah baris sebelumnya).
 
 Butuh : pip install pygame   (atau pygame-ce)
-Input : lyrics.txt  -> format LRC:  [mm:ss.xx] teks lirik
-        file musik  -> music.mp3 / lagu.mp3 / audio apa saja (.mp3 .ogg .wav .flac)
-Semua teks rata kiri + nomor baris ala VS Code; kamera zoom dekat ikut teks yg diketik (zoom out pas jeda); kode latar cuma muncul pas ending; looping otomatis (--no-loop utk mati)
 Kontrol: SPASI pause | R ulang | F fullscreen | [ ] geser sinkron 0.1s | ESC keluar
 """
 import argparse
+import bisect
 import math
 import os
 import random
 import re
 import sys
+from types import SimpleNamespace as NS
 
 try:
     import pygame
@@ -31,25 +46,25 @@ except ImportError:
     sys.exit("pygame belum terpasang. Jalankan: pip install pygame  (atau pygame-ce)")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-WINDOW_SIZE = (540, 960)
+WINDOW_SIZE = (1280, 720)
+PORTRAIT_SIZE = (540, 960)
 FPS = 60
-END_FX = 2.6   # detik: kode latar muncul sekali (fade in -> fade out) pas mau ending
+DH = 1080.0
 AUDIO_EXT = (".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus")
-FX = {"glow": True, "reflection": True, "bokeh": True, "streaks": True,
-      "dense_code": True, "aberration": True, "shake": True}
-
+FX = {"glitch": True, "bloom": True, "streaks": True, "shake": True, "reflection": True}
+ZOOM_TYPE = 4.0
+SUGGEST_MAX_CPS = 12.0
 
 ASCII_OPS = str.maketrans({"λ": "\\", "→": "->", "←": "<-", "⇒": "=>", "≠": "/=", "≥": ">=", "≤": "<="})
 
 
 def has_glyphs(font, chars):
-    """True kalau SEMUA karakter benar-benar punya glyph (bukan kotak tofu / kosong)."""
     def shot(ch):
         try:
             return pygame.image.tostring(font.render(ch, False, (255, 255, 255)), "RGBA")
         except Exception:
             return None
-    ref = shot("\uffff")                      # karakter tak-ada -> gambar tofu font ini
+    ref = shot("\uffff")
     for ch in chars:
         img = shot(ch)
         if img is None or img == ref:
@@ -61,9 +76,6 @@ def clamp(v, a, b):
     return max(a, min(b, v))
 
 
-# ======================================================================
-#  BAHASA: tokenizer + pewarnaan per sintaks
-# ======================================================================
 class Lang:
     def __init__(self, rules, colors, fixup=None):
         self.re = re.compile("|".join(f"(?P<{n}>{p})" for n, p in rules))
@@ -77,7 +89,6 @@ class Lang:
         return [(t, self.colors.get(k, self.colors["id"])) for t, k in kinds]
 
 
-# ---- 1. JavaScript ---------------------------------------------------
 JS = Lang(
     [("comment", r"//.*"),
      ("str", r"\"[^\"]*\"?|'[^']*'?|`[^`]*`?"),
@@ -90,7 +101,6 @@ JS = Lang(
      "str": (240, 120, 90), "num": (120, 220, 170), "arrow": (255, 200, 120),
      "id": (236, 236, 236), "punc": (175, 175, 185), "comment": (110, 115, 130)})
 
-# ---- 2. Rust ---------------------------------------------------------
 RUST = Lang(
     [("comment", r"//.*"),
      ("life", r"'[A-Za-z_]\w*(?!['\w])"),
@@ -106,7 +116,6 @@ RUST = Lang(
      "num": (255, 160, 100), "arrow": (255, 130, 90), "path": (185, 160, 140),
      "id": (232, 222, 208), "punc": (170, 150, 135), "comment": (120, 105, 95)})
 
-# ---- 3. Haskell (dengan ligatur) --------------------------------------
 HASKELL = Lang(
     [("comment", r"--.*"),
      ("str", r"\"[^\"]*\"?"),
@@ -120,7 +129,6 @@ HASKELL = Lang(
      "fn": (225, 195, 255), "str": (255, 220, 140), "num": (150, 230, 200),
      "id": (238, 232, 245), "punc": (170, 160, 190), "comment": (120, 110, 140)})
 
-# ---- 4. SQL ------------------------------------------------------------
 SQL = Lang(
     [("comment", r"--.*"),
      ("str", r"'(?:[^']|'')*'?"),
@@ -132,7 +140,6 @@ SQL = Lang(
      "num": (255, 255, 255), "id": (110, 205, 125), "punc": (70, 155, 88),
      "comment": (60, 110, 70)})
 
-# ---- 5. Lisp (kurung pelangi) -----------------------------------------
 RAINBOW = [(255, 110, 110), (255, 190, 90), (240, 230, 100),
            (120, 230, 140), (100, 200, 255), (190, 140, 255)]
 LISP_KW = {"define", "lambda", "let", "let*", "letrec", "cond", "else", "if", "begin",
@@ -181,11 +188,6 @@ LISP = Lang(
     fixup=lisp_fixup)
 
 
-# ======================================================================
-#  WARNA: meniru tema editor asli tiap bahasa
-#  JS = VS Code Dark+ | Rust = One Dark | Haskell = Dracula
-#  SQL = Monokai      | Lisp = Tokyo Night + kurung pelangi
-# ======================================================================
 def make_pal(**c):
     c.setdefault("arrow", c["op"])
     c.setdefault("path", c["op"])
@@ -213,7 +215,7 @@ LISP_PAL = make_pal(kw=(187, 154, 247), fn=(122, 162, 247), quote=(125, 207, 255
                     num=(255, 158, 100), op=(137, 221, 255), punc=(192, 202, 245), id=(192, 202, 245),
                     comment=(86, 95, 137))
 for _lang, _pal in ((JS, JS_PAL), (RUST, RUST_PAL), (HASKELL, HASKELL_PAL), (SQL, SQL_PAL), (LISP, LISP_PAL)):
-    _lang.colors = _pal          # dipakai juga untuk baris "=" (kode apa adanya)
+    _lang.colors = _pal
 
 JS_KW = set("const let var await async new return function yield if else for of in break throw try catch".split())
 RUST_KW = set("fn let mut match impl pub struct enum use as where move loop if else return dyn for in self".split())
@@ -223,15 +225,7 @@ SQL_KW = set("select from where with as join on group by order limit having unio
              "returning conflict do nothing".split())
 
 
-# ======================================================================
-#  GAYA SINTAKS: lirik-nya sendiri yang diubah jadi "bentuk kode"
-#  Tidak ada kerangka/keyword kode asli yang ditempel. Yang berubah hanya:
-#  huruf kapital, pemisah, simbol. Tiap token dapat peran (fungsi, properti,
-#  tipe, operator, dst) -> warna sesuai peran seperti di editor asli.
-#  Kata lirik yang kebetulan sama dengan keyword bahasanya ikut berwarna keyword.
-# ======================================================================
 def clean_words(raw):
-    """Ambil kata-kata lirik; tanda baca dibuang supaya aman jadi identifier."""
     ws = [re.sub(r"[\W_]", "", w) for w in raw.split()]
     return [w for w in ws if w] or ["..."]
 
@@ -265,7 +259,6 @@ def _tf(tf, k, x):
 
 
 def _chain(ws, W, sep, first, mid, last, tf=None):
-    """kata1 <sep> kata2 <sep> kata3 ... ; peran: pertama / tengah / terakhir."""
     out, n = [], len(ws)
     for k, x in enumerate(ws):
         if k:
@@ -282,7 +275,6 @@ def _str(post, q='"'):
     return lambda w, W: [S(q + " ".join(w) + q)] + ([P(post)] if post else [])
 
 
-# ---- JavaScript ------------------------------------------------------
 def _js_dollar(w, W):
     out = []
     for k, x in enumerate(w):
@@ -297,18 +289,17 @@ def _js_call(w, W):
 
 
 JS_S = [
-    _c(O("."), "obj", "prop", "fn", post=[P("();")]),                  # aku.masih.mencintaimu();
-    _c((" => ", "arrow"), "param", "param", "obj", post=[P(";")]),     # aku => masih => mencintaimu;
-    _c(O("?."), "obj", "prop", "prop", post=[P(";")]),                 # aku?.masih?.mencintaimu;
-    _c(P(", "), "prop", "prop", "prop", pre=[P("{ ")], post=[P(" }")]),  # { aku, masih, mencintaimu }
-    _c(P(", "), "obj", "obj", "obj", pre=[P("["), O("...")], post=[P("]")]),  # [...aku, masih]
-    _js_dollar,                                                        # $aku $masih $mencintaimu;
-    _js_call,                                                          # akuMasih(mencintaimu);
-    _str(";"),                                                         # "aku masih mencintaimu";
+    _c(O("."), "obj", "prop", "fn", post=[P("();")]),
+    _c((" => ", "arrow"), "param", "param", "obj", post=[P(";")]),
+    _c(O("?."), "obj", "prop", "prop", post=[P(";")]),
+    _c(P(", "), "prop", "prop", "prop", pre=[P("{ ")], post=[P(" }")]),
+    _c(P(", "), "obj", "obj", "obj", pre=[P("["), O("...")], post=[P("]")]),
+    _js_dollar,
+    _js_call,
+    _str(";"),
 ]
 
 
-# ---- Rust --------------------------------------------------------------
 def _rust_amp(w, W):
     out = []
     for k, x in enumerate(w):
@@ -325,18 +316,17 @@ def _rust_gen(w, W):
 
 
 RUST_S = [
-    _c(("::", "path"), "type", "obj", "fn", tf="first", post=[P("();")]),   # Aku::masih::mencintaimu();
-    _rust_amp,                                                              # &aku, &masih, &mencintaimu;
-    _c((" -> ", "arrow"), "obj", "type", "type", tf="rest", post=[P(";")]),  # aku -> Masih -> Mencintaimu;
+    _c(("::", "path"), "type", "obj", "fn", tf="first", post=[P("();")]),
+    _rust_amp,
+    _c((" -> ", "arrow"), "obj", "type", "type", tf="rest", post=[P(";")]),
     lambda w, W: ([(w[0] + "!", "macro"), P("(")]
-                  + _chain(w[1:], W, P(", "), "obj", "obj", "obj") + [P(");")]),  # aku!(masih, mencintaimu);
-    _rust_gen,                                                              # Aku<'masih, Mencintaimu>;
-    lambda w, W: [("_".join(x.upper() for x in w), "const"), P(";")],       # AKU_MASIH_MENCINTAIMU;
+                  + _chain(w[1:], W, P(", "), "obj", "obj", "obj") + [P(");")]),
+    _rust_gen,
+    lambda w, W: [("_".join(x.upper() for x in w), "const"), P(";")],
     _str(";"),
 ]
 
 
-# ---- Haskell (ligatur ditulis langsung: λ → ← ⇒ ≠) ----------------------
 def _hs_lam(w, W):
     return ([("λ", "op"), W(w[0], "param"), (" → ", "arrow")]
             + _chain(w[1:] or w[:1], W, O(" ++ "), "id", "id", "id"))
@@ -358,42 +348,40 @@ def _hs_dollar(w, W):
 
 
 HASKELL_S = [
-    _hs_lam,                                                     # λaku → masih ++ mencintaimu
-    _hs_sig,                                                     # aku :: Masih → Mencintaimu
-    _hs_bind,                                                    # aku ← masih ++ mencintaimu
-    _hs_dollar,                                                  # aku . masih $ mencintaimu
+    _hs_lam,
+    _hs_sig,
+    _hs_bind,
+    _hs_dollar,
     _c(O(" <$> "), "fn", "fn", "id"),
     _c(O(" >>= "), "fn", "fn", "id"),
-    _c((" ⇒ ", "arrow"), "type", "type", "type", tf="all"),      # Aku ⇒ Masih ⇒ Mencintaimu
+    _c((" ⇒ ", "arrow"), "type", "type", "type", tf="all"),
     _c(O(" ≠ "), "id", "id", "id"),
-    _c(P(", "), "id", "id", "id", pre=[P("(")], post=[P(")")]),  # (aku, masih, mencintaimu)
+    _c(P(", "), "id", "id", "id", pre=[P("(")], post=[P(")")]),
     _str(""),
 ]
 
 
-# ---- SQL (HURUF KAPITAL) -------------------------------------------------
 def _sql_fn(w, W):
     return ([W(w[0].upper(), "fn"), P("(")]
             + _chain(w[1:], W, P(", "), "id", "id", "id", "up") + [P(");")])
 
 
 SQL_S = [
-    _c(P(", "), "id", "id", "id", "up", post=[P(";")]),          # AKU, MASIH, MENCINTAIMU;
-    lambda w, W: [W("_".join(w).upper(), "id"), P(";")],         # AKU_MASIH_MENCINTAIMU;
-    _sql_fn,                                                     # AKU(MASIH, MENCINTAIMU);
+    _c(P(", "), "id", "id", "id", "up", post=[P(";")]),
+    lambda w, W: [W("_".join(w).upper(), "id"), P(";")],
+    _sql_fn,
     _c(O(" || "), "id", "id", "id", "up", post=[P(";")]),
     _c(P(", "), "id", "id", "id", "up", pre=[P("(")], post=[P(")")]),
-    _c(P("."), "type", "id", "id", "up", post=[P(";")]),         # AKU.MASIH.MENCINTAIMU;
+    _c(P("."), "type", "id", "id", "up", post=[P(";")]),
     _c(O("::"), "id", "id", "type", "up", post=[P(";")]),
     _c(O(" * "), "id", "id", "id", "up", post=[P(";")]),
-    _str(";", "'"),                                              # 'aku masih mencintaimu';
+    _str(";", "'"),
 ]
 
 
-# ---- Lisp (string -> diwarnai tokenizer LISP: kurung pelangi per kedalaman) --
 LISP_S = [
     lambda w, W: "(" + " ".join(w) + ")",
-    lambda w, W: "(" + " (".join(w) + ")" * len(w),                      # (aku (masih (mencintaimu)))
+    lambda w, W: "(" + " (".join(w) + ")" * len(w),
     lambda w, W: "'(" + " ".join(w) + ")",
     lambda w, W: "(" + " ".join("(" + x + ")" for x in w) + ")",
     lambda w, W: "(" + "-".join(w) + ")",
@@ -403,8 +391,69 @@ LISP_S = [
 ]
 
 
+HEADERS = {
+    1: [
+        "import { createPlayer } from './player.js';",
+        "import lyrics from './lirik.json';",
+        "const audio = new Audio('./musik.mp3');",
+        "",
+        "// cinematic lyric by Official Marz57",
+    ],
+    2: [
+        "use std::fs;",
+        "use std::io::{self, Write};",
+        "use serde::{Deserialize, Serialize};",
+        "",
+        "// cinematic lyric by Official Marz57",
+    ],
+    3: [
+        "module Lirik where",
+        "import Data.Text (Text)",
+        "import Control.Monad (forM_)",
+        "",
+        "-- cinematic lyric by Official Marz57",
+    ],
+    4: [
+        "-- schema for cinematic lyrics",
+        "CREATE TABLE IF NOT EXISTS lyrics (",
+        "  id SERIAL PRIMARY KEY,",
+        "  line TEXT NOT NULL,",
+        "  ts INTERVAL",
+        ");",
+        "",
+        "-- cinematic lyric by Official Marz57",
+    ],
+    5: [
+        "(defpackage :lirik",
+        "  (:use :cl)",
+        "  (:export :play))",
+        "",
+        "(in-package :lirik)",
+        "",
+        ";; cinematic lyric by Official Marz57",
+    ],
+    6: [
+        "defmodule Lirik do",
+        "  @moduledoc \"Cinematic lyric player\"",
+        "  use GenServer",
+        "",
+        "  # entry point",
+        "# cinematic lyric by Official Marz57",
+    ],
+    7: [
+        "; NASM x86_64 assembly code for cinematic",
+        "section .data",
+        "    msg db 'lirik', 0",
+        "section .text",
+        "    global _start",
+        "",
+        "_start:",
+        "; cinematic lyric by Official Marz57",
+    ],
+}
+
+
 def codify(th, i, raw):
-    """Baris lirik -> daftar (teks, warna). Baris diawali "=" dipakai apa adanya."""
     raw = raw.strip()
     pal, lang, kws = th["pal"], th["lang"], th["kws"]
     if raw.startswith("="):
@@ -422,71 +471,301 @@ def codify(th, i, raw):
     out = styles[(i + len(ws)) % len(styles)](ws, W)
     if isinstance(out, str):
         return lang.tokenize(out)
-    return [(t, pal.get(k, pal["id"])) for t, k in out]
+    tokens = [(t, pal.get(k, pal["id"])) for t, k in out]
+    if (i % 3) == 1 and tokens and not tokens[0][0].startswith((" ", "\t")):
+        tokens = [("  ", pal["id"])] + tokens
+    elif (i % 5) == 2 and tokens and not tokens[0][0].startswith((" ", "\t")):
+        tokens = [("    ", pal["id"])] + tokens
+    return tokens
 
 
-# ======================================================================
-#  5 TIPOGRAFI
-# ======================================================================
-GUT, GUT_HI = (110, 118, 129), (205, 210, 220)     # nomor baris ala VS Code (redup / baris aktif)
-DEFAULT_FONTS = "dejavusansmono,consolas,menlo,couriernew"
+ELIXIR = Lang(
+    [("comment", r"#.*"),
+     ("str", r"\"[^\"]*\"?"),
+     ("sigil", r"~[a-zA-Z]"),
+     ("attr", r"@[a-z_]\w*"),
+     ("atom", r":[A-Za-z_]\w*|\b[a-z_]\w*:(?!:)"),
+     ("kw", r"\b(?:def|defp|defmodule|do|end|fn|case|cond|if|else|when|with|for|in|import|use|alias|unless|raise|rescue|receive|spawn|nil|true|false|and|or|not)\b"),
+     ("type", r"\b[A-Z]\w*"),
+     ("fn", r"[a-z_]\w*[?!]?(?=\()"),
+     ("num", r"\d+"),
+     ("op", r"\|>|<>|<-|->|\+\+|--|==|=~|\.\.|&|\||\\\\"),
+     ("id", r"[A-Za-z_]\w*"), ("ws", r"\s+"), ("punc", r".")],
+    {})
+ASM = Lang(
+    [("comment", r";.*"),
+     ("str", r"\"[^\"]*\"?|'[^']*'?"),
+     ("label", r"\.?[A-Za-z_][\w.]*:"),
+     ("hex", r"0[xX][0-9a-fA-F]+|\b[0-9][0-9a-fA-F]*[hH]\b"),
+     ("num", r"\b\d+\b"),
+     ("kw", r"(?i:\b(?:section|global|extern|db|dw|dd|dq|equ|times|resb|resw|resd|resq|align|bits|default|segment)\b)"),
+     ("instr", r"(?i:\b(?:mov|push|pop|add|sub|mul|div|imul|idiv|xor|and|or|not|shl|shr|cmp|test|jmp|je|jne|jg|jl|jge|jle|ja|jb|call|ret|int|syscall|lea|inc|dec|nop|loop|leave|enter|hlt)\b)"),
+     ("reg", r"(?i:%?\b(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|[abcd][lh]|r(?:8|9|1[0-5])[dwb]?|xmm\d+|rip)\b)"),
+     ("id", r"[A-Za-z_$%.]\w*"), ("ws", r"\s+"), ("punc", r".")],
+    {})
 
-# font = (daftar nama font dicoba berurutan, bold, italic, glyph wajib ada)
+ELIXIR_PAL = make_pal(kw=(254, 222, 93), fn=(54, 249, 246), type=(254, 68, 80), atom=(249, 126, 114),
+                      attr=(255, 139, 57), sigil=(254, 222, 93), str=(255, 139, 57), num=(249, 126, 114),
+                      op=(254, 222, 93), arrow=(254, 222, 93), punc=(184, 177, 190), id=(255, 126, 219),
+                      obj=(255, 126, 219), param=(255, 126, 219), prop=(255, 126, 219),
+                      comment=(132, 139, 189))
+ASM_PAL = make_pal(kw=(251, 73, 52), instr=(251, 73, 52), reg=(131, 165, 152), hex=(211, 134, 155),
+                   num=(211, 134, 155), label=(250, 189, 47), str=(184, 187, 38), op=(142, 192, 124),
+                   punc=(168, 153, 132), id=(235, 219, 178), fn=(184, 187, 38), type=(250, 189, 47),
+                   obj=(131, 165, 152), param=(131, 165, 152), comment=(146, 131, 116))
+ELIXIR.colors = ELIXIR_PAL
+ASM.colors = ASM_PAL
+ELIXIR_KW = set("def defp defmodule do end fn case cond if else when with for in import use alias unless "
+                "raise rescue receive spawn nil true false and or not".split())
+ASM_KW = set("section global extern db dw dd dq equ times align bits mov push pop add sub mul div xor and or "
+             "not shl shr cmp test jmp je jne call ret int syscall lea inc dec nop loop leave hlt".split())
+
+
+def _ex_atoms(w, W):
+    out = [P("{")]
+    for k, x in enumerate(w):
+        out += ([P(", ")] if k else []) + [(":" + x, "atom")]
+    return out + [P("}")]
+
+
+def _ex_map(w, W):
+    keys, vals = w[::2], w[1::2]
+    out = [P("%{")]
+    for k, key in enumerate(keys):
+        out += ([P(", ")] if k else []) + [(key + ":", "atom"), P(" ")]
+        out.append(W(vals[k], "id") if k < len(vals) else ("nil", "kw"))
+    return out + [P("}")]
+
+
+def _ex_mod(w, W):
+    out, n = [], len(w)
+    for k, x in enumerate(w):
+        out += ([P(".")] if k else []) + [W(cap(x), "type") if k < n - 1 else W(x, "fn")]
+    return out + [P("()")]
+
+
+ELIXIR_S = [
+    _c(O(" |> "), "obj", "fn", "fn", post=[P("()")]),
+    lambda w, W: [(":" + "_".join(w), "atom")],
+    _ex_atoms,
+    lambda w, W: [O("~w"), P("("), S(" ".join(w)), P(")a")],
+    _ex_map,
+    _ex_mod,
+    lambda w, W: [("@" + w[0], "attr")] + (
+        [P(" "), S('"' + " ".join(w[1:]) + '"')] if len(w) > 1 else []),
+    _c(O(" <> "), "id", "id", "id", pre=[P("&(")], post=[P(")")]),
+    _c((" <- ", "arrow"), "id", "id", "id"),
+    _str(""),
+]
+
+ASM_S = [
+    lambda w, W: [("." + "_".join(w) + ":", "label")],
+    _c(O(" + "), "reg", "id", "id", pre=[P("[")], post=[P("]")]),
+    _c(P(", "), "reg", "id", "id"),
+    lambda w, W: [x for k, y in enumerate(w) for x in ([P(" ")] if k else []) + [("%" + y, "reg")]],
+    lambda w, W: [x for k, y in enumerate(w) for x in ([P(", ")] if k else []) + [("$" + y, "num")]],
+    _c(O(":"), "reg", "id", "id"),
+    lambda w, W: [S('"' + " ".join(w) + '"'), P(", "), ("0", "num")],
+    lambda w, W: [("_".join(w), "label"), P(":")],
+    _c(O(" * "), "id", "id", "id", pre=[P("[")], post=[P("]")]),
+]
+
+BRACKET = [(255, 215, 0), (218, 112, 214), (23, 159, 255)]
+BR_RE = re.compile(r"([()\[\]{}])")
+
+
+def colorize_brackets(tokens, skip):
+    out, depth = [], 0
+    for text, col in tokens:
+        if col in skip or not BR_RE.search(text):
+            out.append((text, col))
+            continue
+        for piece in BR_RE.split(text):
+            if not piece:
+                continue
+            if piece in "([{":
+                out.append((piece, BRACKET[depth % 3]))
+                depth += 1
+            elif piece in ")]}":
+                depth = max(0, depth - 1)
+                out.append((piece, BRACKET[depth % 3]))
+            else:
+                out.append((piece, col))
+    return out
+
+
+def ui(**c):
+    c.setdefault("remote_fg", (255, 255, 255))
+    c.setdefault("border", (0, 0, 0))
+    c.setdefault("crumb_fg", c["gut_on"])
+    c.setdefault("panel", c["ed"])
+    c.setdefault("sel", c["line_hl"])
+    return c
+
+
+UI_DARKPLUS = ui(title=(60, 60, 60), title_fg=(204, 204, 204), act=(51, 51, 51), act_fg=(133, 133, 133),
+                 act_on=(255, 255, 255), side=(37, 37, 38), side_fg=(204, 204, 204), side_hi=(4, 57, 94),
+                 tab_bar=(37, 37, 38), tab_on=(30, 30, 30), tab_off=(45, 45, 45), tab_fg_on=(255, 255, 255),
+                 tab_fg_off=(150, 150, 150), tab_top=(0, 122, 204), ed=(30, 30, 30), line_hl=(40, 40, 40),
+                 gut=(110, 118, 129), gut_on=(200, 200, 200), status=(0, 122, 204), status_fg=(255, 255, 255),
+                 remote=(22, 130, 93), accent=(0, 122, 204), border=(43, 43, 43))
+UI_ONEDARK = ui(title=(33, 37, 43), title_fg=(157, 165, 180), act=(40, 44, 52), act_fg=(92, 99, 112),
+                act_on=(215, 218, 224), side=(33, 37, 43), side_fg=(157, 165, 180), side_hi=(44, 49, 60),
+                tab_bar=(33, 37, 43), tab_on=(40, 44, 52), tab_off=(33, 37, 43), tab_fg_on=(215, 218, 224),
+                tab_fg_off=(92, 99, 112), tab_top=(229, 192, 123), ed=(40, 44, 52), line_hl=(44, 49, 60),
+                gut=(76, 82, 99), gut_on=(171, 178, 191), status=(33, 37, 43), status_fg=(157, 165, 180),
+                remote=(76, 120, 203), accent=(97, 175, 239), border=(24, 26, 31))
+UI_DRACULA = ui(title=(25, 26, 33), title_fg=(248, 248, 242), act=(52, 55, 70), act_fg=(98, 114, 164),
+                act_on=(248, 248, 242), side=(33, 34, 44), side_fg=(248, 248, 242), side_hi=(68, 71, 90),
+                tab_bar=(25, 26, 33), tab_on=(40, 42, 54), tab_off=(25, 26, 33), tab_fg_on=(248, 248, 242),
+                tab_fg_off=(98, 114, 164), tab_top=(255, 121, 198), ed=(40, 42, 54), line_hl=(50, 52, 66),
+                gut=(98, 114, 164), gut_on=(248, 248, 242), status=(25, 26, 33), status_fg=(248, 248, 242),
+                remote=(189, 147, 249), remote_fg=(40, 42, 54), accent=(189, 147, 249), border=(25, 26, 33))
+UI_MONOKAI = ui(title=(30, 31, 28), title_fg=(204, 204, 194), act=(39, 40, 34), act_fg=(117, 113, 94),
+                act_on=(248, 248, 242), side=(30, 31, 28), side_fg=(204, 204, 194), side_hi=(62, 61, 50),
+                tab_bar=(30, 31, 28), tab_on=(39, 40, 34), tab_off=(30, 31, 28), tab_fg_on=(248, 248, 242),
+                tab_fg_off=(117, 113, 94), tab_top=(166, 226, 46), ed=(39, 40, 34), line_hl=(62, 61, 50),
+                gut=(144, 144, 138), gut_on=(248, 248, 242), status=(62, 61, 50), status_fg=(248, 248, 242),
+                remote=(249, 38, 114), accent=(166, 226, 46), border=(25, 26, 22))
+UI_TOKYO = ui(title=(22, 22, 30), title_fg=(169, 177, 214), act=(22, 22, 30), act_fg=(86, 95, 137),
+              act_on=(169, 177, 214), side=(22, 22, 30), side_fg=(120, 124, 153), side_hi=(41, 46, 66),
+              tab_bar=(22, 22, 30), tab_on=(26, 27, 38), tab_off=(22, 22, 30), tab_fg_on=(192, 202, 245),
+              tab_fg_off=(86, 95, 137), tab_top=(122, 162, 247), ed=(26, 27, 38), line_hl=(32, 35, 52),
+              gut=(59, 66, 97), gut_on=(115, 122, 162), status=(22, 22, 30), status_fg=(86, 95, 137),
+              remote=(122, 162, 247), remote_fg=(22, 22, 30), accent=(122, 162, 247), border=(16, 16, 22))
+UI_SYNTH = ui(title=(23, 21, 32), title_fg=(255, 255, 255), act=(23, 21, 32), act_fg=(132, 139, 189),
+              act_on=(255, 126, 219), side=(36, 27, 47), side_fg=(220, 210, 230), side_hi=(52, 41, 79),
+              tab_bar=(36, 27, 47), tab_on=(38, 35, 53), tab_off=(36, 27, 47), tab_fg_on=(255, 255, 255),
+              tab_fg_off=(132, 139, 189), tab_top=(54, 249, 246), ed=(38, 35, 53), line_hl=(52, 41, 79),
+              gut=(132, 139, 189), gut_on=(255, 255, 255), status=(36, 27, 47), status_fg=(255, 126, 219),
+              remote=(255, 126, 219), remote_fg=(36, 27, 47), accent=(54, 249, 246), border=(23, 21, 32))
+UI_GRUVBOX = ui(title=(29, 32, 33), title_fg=(235, 219, 178), act=(29, 32, 33), act_fg=(146, 131, 116),
+                act_on=(235, 219, 178), side=(29, 32, 33), side_fg=(213, 196, 161), side_hi=(60, 56, 54),
+                tab_bar=(29, 32, 33), tab_on=(40, 40, 40), tab_off=(29, 32, 33), tab_fg_on=(235, 219, 178),
+                tab_fg_off=(146, 131, 116), tab_top=(250, 189, 47), ed=(40, 40, 40), line_hl=(60, 56, 54),
+                gut=(124, 111, 100), gut_on=(235, 219, 178), status=(80, 73, 69), status_fg=(235, 219, 178),
+                remote=(215, 153, 33), remote_fg=(40, 40, 40), accent=(250, 189, 47), border=(20, 22, 23))
+
+UI_FONTS = "segoeui,ubuntu,notosans,dejavusans,liberationsans,arial,helvetica"
+
 THEMES = {
     1: dict(
-        name="JavaScript neon", lang=JS, styles=JS_S, pal=JS_PAL, kws=JS_KW,
+        name="JavaScript | Dark+", short="JavaScript", file="lirik.js",
+        lang=JS, styles=JS_S, pal=JS_PAL, kws=JS_KW, ui=UI_DARKPLUS, brackets=True,
         font=("jetbrainsmono,firacode,cascadiamono,consolas,menlo,dejavusansmono", False, False, ""),
-        bg=((5, 9, 18), (0, 0, 0)), glow1=(22, 70, 120), glow2=(110, 55, 10),
-        bokeh=[(255, 150, 50), (70, 130, 220), (60, 170, 170)],
-        streak=(255, 135, 35), flower=(255, 150, 60),
-        cursor=("block", (255, 32, 32)),
-        scale=1.0, lh=2.1, cam_k=1.0, shake=1.0, ab=1.0, scan=False, speed=13,
-        shots=[("close", 0), ("pull", -3), ("medium", 2), ("close", 0), ("push", 3),
-               ("wide", -2), ("close", 2.5), ("pull", 0), ("medium", -2), ("push", 0)]),
+        tabs=["index.js", "lirik.js", "package.json", "README.md"],
+        tree=[(0, "node_modules", "dir"), (0, "src", "dir_open"), (1, "audio", "dir"), (1, "index.js", "js"),
+              (1, "lirik.js", "js"), (1, "player.js", "js"), (0, ".gitignore", "git"),
+              (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3"), (0, "package.json", "json"),
+              (0, "README.md", "md")],
+        term=("node lirik.js", ["[nodemon] 3.0.1", "[nodemon] watching path(s): src/**/*", "[nodemon] starting `node lirik.js`"]),
+        diag=[("warn", "'aku' is declared but its value is never read."), ("err", "Cannot find name 'masih'.")],
+        cursor=("block", (255, 32, 32)), scale=1.0, branch="main",
+        fx=dict(p="spark", pcol=[(255, 170, 60), (255, 120, 40), (255, 220, 120)], ring=False, bloom=0.85,
+                scan=False, glitch=False, streak=(255, 135, 35), bokeh=[(255, 150, 50), (70, 130, 220)]),
+        cam_k=0.85, shake=0.9, ab=1.45, speed=12,
+        shots=[("close", 0), ("pull", -1), ("medium", 1), ("close", 0), ("push", 1), ("wide", -1),
+               ("close", 1), ("pull", 0), ("medium", -1), ("push", 0)]),
     2: dict(
-        name="Rust karat", lang=RUST, styles=RUST_S, pal=RUST_PAL, kws=RUST_KW,
+        name="Rust | One Dark Pro", short="Rust", file="lirik.rs",
+        lang=RUST, styles=RUST_S, pal=RUST_PAL, kws=RUST_KW, ui=UI_ONEDARK, brackets=True,
         font=("sourcecodepro,ubuntumono,liberationmono,couriernew,dejavusansmono", True, False, ""),
-        bg=((17, 9, 6), (2, 1, 1)), glow1=(125, 50, 15), glow2=(90, 30, 10),
-        bokeh=[(255, 140, 60), (200, 90, 40), (255, 200, 120)],
-        streak=(255, 120, 40), flower=None,
-        cursor=("under", (255, 180, 60)),
-        scale=1.08, lh=2.2, cam_k=1.2, shake=1.0, ab=0.8, scan=False, speed=11,
-        shots=[("close", 0), ("push", 2), ("pull", -2), ("close", 0), ("medium", 1.5), ("push", -1.5)]),
+        tabs=["main.rs", "lirik.rs", "Cargo.toml", "lib.rs"],
+        tree=[(0, "src", "dir_open"), (1, "bin", "dir"), (1, "lib.rs", "rs"), (1, "lirik.rs", "rs"),
+              (1, "main.rs", "rs"), (0, "target", "dir"), (0, "Cargo.lock", "lock"), (0, "Cargo.toml", "json"),
+              (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3")],
+        term=("cargo run --release", ["   Compiling typography lyrics v0.1.0 (~/typography lyrics)", "    Finished release [optimized] target(s) in 4.21s", "     Running `target/release/typography-lyrics`"]),
+        diag=[("warn", "unused variable: `aku`"), ("err", "cannot find value `masih` in this scope")],
+        cursor=("under", (255, 180, 60)), scale=1.0, branch="master",
+        fx=dict(p="ember", pcol=[(255, 140, 60), (230, 90, 40), (255, 200, 120)], ring=False, bloom=0.70,
+                scan=False, glitch=False, streak=(255, 120, 40), bokeh=[(255, 140, 60), (200, 90, 40)]),
+        cam_k=0.95, shake=0.95, ab=1.25, speed=11,
+        shots=[("close", 0), ("push", 1), ("pull", -1), ("close", 0), ("medium", 1), ("push", -1)]),
     3: dict(
-        name="Haskell ligatur", lang=HASKELL, styles=HASKELL_S, pal=HASKELL_PAL, kws=HASKELL_KW,
+        name="Haskell | Dracula", short="Haskell", file="lirik.hs",
+        lang=HASKELL, styles=HASKELL_S, pal=HASKELL_PAL, kws=HASKELL_KW, ui=UI_DRACULA, brackets=True,
         font=("firacode,cascadiacode,jetbrainsmono,dejavusansmono,consolas,menlo", False, True, "λ→←⇒≠"),
-        bg=((12, 6, 20), (0, 0, 4)), glow1=(90, 30, 130), glow2=(20, 90, 110),
-        bokeh=[(200, 100, 255), (90, 220, 220), (255, 120, 200)],
-        streak=(190, 90, 255), flower=(210, 130, 255),
-        cursor=("bar", (255, 90, 200)),
-        scale=0.95, lh=2.0, cam_k=0.9, shake=0.7, ab=1.0, scan=False, speed=12,
-        shots=[("medium", -3), ("wide", 2), ("pull", -2.5), ("medium", 3), ("push", 2), ("wide", -3)]),
+        tabs=["Main.hs", "Lirik.hs", "cabal.project", "stack.yaml"],
+        tree=[(0, "__pycache__", "dir"), (0, "src", "dir_open"), (1, "Lirik.hs", "hs"), (1, "Lib.hs", "hs"),
+              (1, "Types.hs", "hs"), (0, "test", "dir"), (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3"),
+              (0, "stack.yaml", "json"), (0, "cabal.project", "json")],
+        term=("cabal run lirik", ["Resolving dependencies...", "Build profile: -w ghc-9.8.2 -O1", "[1 of 2] Compiling Lirik ( src/Lirik.hs )"]),
+        diag=[("warn", "Defined but not used: aku"), ("err", "Variable not in scope: masih")],
+        cursor=("bar", (255, 90, 200)), scale=1.0, branch="main",
+        fx=dict(p="ring", pcol=[(189, 147, 249), (255, 121, 198), (139, 233, 253)], ring=True, bloom=0.80,
+                scan=False, glitch=False, streak=(190, 90, 255), bokeh=[(200, 100, 255), (90, 220, 220)]),
+        cam_k=0.80, shake=0.75, ab=1.35, speed=11,
+        shots=[("medium", -1), ("wide", 1), ("pull", -1), ("medium", 1), ("push", 1), ("wide", -1)]),
     4: dict(
-        name="SQL terminal CRT", lang=SQL, styles=SQL_S, pal=SQL_PAL, kws=SQL_KW,
+        name="SQL | Monokai CRT", short="SQL", file="lirik.sql",
+        lang=SQL, styles=SQL_S, pal=SQL_PAL, kws=SQL_KW, ui=UI_MONOKAI, brackets=True,
         font=("lucidaconsole,vt323,couriernew,consolas,dejavusansmono", True, False, ""),
-        bg=((0, 9, 2), (0, 0, 0)), glow1=(10, 90, 30), glow2=(5, 60, 20),
-        bokeh=[(60, 255, 120), (30, 200, 90)],
-        streak=(80, 255, 130), flower=None,
-        cursor=("block", (110, 255, 140)),
-        scale=0.88, lh=2.0, cam_k=1.3, shake=1.7, ab=1.6, scan=True, speed=16,
-        shots=[("medium", 0), ("close", 0), ("medium", 0.8), ("push", 0), ("wide", -0.8)]),
+        tabs=["schema.sql", "lirik.sql", "seed.sql", "migrate.sql"],
+        tree=[(0, "db", "dir_open"), (1, "lirik.sql", "sql"), (1, "migrate.sql", "sql"), (1, "schema.sql", "sql"),
+              (1, "seed.sql", "sql"), (0, "backup", "dir"), (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3"),
+              (0, ".env", "git")],
+        term=("psql -d lirik -f db/lirik.sql", ["psql (16.2)", "Type \"help\" for help.", "lirik=# \\i db/lirik.sql"]),
+        diag=[("warn", "Unknown column 'aku' in 'field list'"), ("err", "syntax error at or near \"masih\"")],
+        cursor=("block", (110, 255, 140)), scale=1.0, branch="develop",
+        fx=dict(p="spark", pcol=[(110, 255, 140), (166, 226, 46), (200, 255, 200)], ring=False, bloom=0.65,
+                scan=True, glitch=True, streak=(80, 255, 130), bokeh=[(60, 255, 120), (30, 200, 90)]),
+        cam_k=1.05, shake=1.4, ab=1.8, speed=14,
+        shots=[("medium", 0), ("close", 0), ("medium", 1), ("push", 0), ("wide", -1)]),
     5: dict(
-        name="Lisp kurung pelangi", lang=LISP, styles=LISP_S, pal=LISP_PAL, kws=LISP_KW,
+        name="Lisp | Tokyo Night", short="Common Lisp", file="lirik.lisp",
+        lang=LISP, styles=LISP_S, pal=LISP_PAL, kws=LISP_KW, ui=UI_TOKYO, brackets=False,
         font=("couriernew,liberationmono,ibmplexmono,menlo,dejavusansmono", False, False, ""),
-        bg=((4, 10, 16), (0, 0, 2)), glow1=(20, 80, 110), glow2=(100, 40, 110),
-        bokeh=[(120, 220, 255), (255, 140, 200), (150, 255, 200)],
-        streak=(150, 210, 255), flower=(170, 230, 255),
-        cursor=("box", (240, 245, 255)),
-        scale=1.0, lh=2.15, cam_k=0.55, shake=0.35, ab=0.4, scan=False, speed=10,
-        shots=[("pull", -2), ("push", 2), ("wide", 0), ("pull", 3), ("medium", -2), ("push", -3)]),
+        tabs=["lirik.asd", "lirik.lisp", "package.lisp", "utils.lisp"],
+        tree=[(0, "src", "dir_open"), (1, "lirik.lisp", "lisp"), (1, "package.lisp", "lisp"),
+              (1, "utils.lisp", "lisp"), (0, "lirik.asd", "json"), (0, "lirik.txt", "txt"),
+              (0, "musik.mp3", "mp3"), (0, "README.md", "md")],
+        term=("sbcl --load lirik.lisp", ["This is SBCL 2.4.1, an implementation of ANSI Common Lisp.", "* (ql:quickload :lirik)", "To load \"lirik\": Load 1 ASDF system: lirik"]),
+        diag=[("warn", "undefined variable: AKU"), ("err", "end of file: unmatched open parenthesis")],
+        cursor=("box", (240, 245, 255)), scale=1.0, branch="main",
+        fx=dict(p="rainbow", pcol=list(RAINBOW), ring=True, bloom=0.75,
+                scan=False, glitch=False, streak=(150, 210, 255), bokeh=[(120, 220, 255), (255, 140, 200)]),
+        cam_k=0.70, shake=0.55, ab=1.1, speed=10,
+        shots=[("pull", -1), ("push", 1), ("wide", 0), ("pull", 1), ("medium", -1), ("push", -1)]),
+    6: dict(
+        name="Elixir | SynthWave '84", short="Elixir", file="lirik.ex",
+        lang=ELIXIR, styles=ELIXIR_S, pal=ELIXIR_PAL, kws=ELIXIR_KW, ui=UI_SYNTH, brackets=True,
+        font=("firacode,jetbrainsmono,cascadiamono,dejavusansmono,consolas,menlo", False, False, ""),
+        tabs=["mix.exs", "lirik.ex", "router.ex", "lirik_test.exs"],
+        tree=[(0, "lib", "dir_open"), (1, "lirik", "dir"), (1, "lirik.ex", "ex"), (1, "router.ex", "ex"),
+              (0, "test", "dir"), (0, "deps", "dir"), (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3"),
+              (0, "mix.exs", "ex"), (0, "mix.lock", "lock")],
+        term=("iex -S mix", ["Erlang/OTP 26 [erts-14.2] [64-bit] [smp:8:8] [jit]", "Interactive Elixir (1.16.1) - press Ctrl+C to exit", "iex(1)> Lirik.play()"]),
+        diag=[("warn", "variable \"aku\" is unused"), ("err", "undefined function masih/0")],
+        cursor=("bar", (255, 126, 219)), scale=1.0, branch="main",
+        fx=dict(p="spark", pcol=[(255, 126, 219), (54, 249, 246), (254, 222, 93)], ring=True, bloom=1.15,
+                scan=False, glitch=False, streak=(255, 80, 200), bokeh=[(255, 126, 219), (54, 249, 246), (254, 222, 93)]),
+        cam_k=0.90, shake=0.85, ab=1.55, speed=12,
+        shots=[("close", 0), ("push", 1), ("medium", -1), ("pull", 1), ("wide", 0), ("close", -1)]),
+    7: dict(
+        name="Assembly | Gruvbox", short="Assembly", file="lirik.asm",
+        lang=ASM, styles=ASM_S, pal=ASM_PAL, kws=ASM_KW, ui=UI_GRUVBOX, brackets=True,
+        font=("ibmplexmono,liberationmono,ubuntumono,dejavusansmono,consolas,menlo", False, False, ""),
+        tabs=["boot.asm", "lirik.asm", "Makefile", "linker.ld"],
+        tree=[(0, "boot", "dir"), (0, "src", "dir_open"), (1, "lirik.asm", "asm"), (1, "macros.inc", "asm"),
+              (1, "syscalls.asm", "asm"), (0, "build", "dir"), (0, "lirik.txt", "txt"), (0, "musik.mp3", "mp3"),
+              (0, "Makefile", "json"), (0, "linker.ld", "lock")],
+        term=("nasm -f elf64 lirik.asm && ld lirik.o", ["nasm: assembling lirik.asm -> lirik.o", "ld: linking lirik.o -> a.out", "./a.out"]),
+        diag=[("warn", "symbol `aku' undefined"), ("err", "invalid combination of opcode and operands")],
+        cursor=("box", (250, 189, 47)), scale=1.0, branch="main",
+        fx=dict(p="bytes", pcol=[(250, 189, 47), (184, 187, 38), (254, 128, 25)], ring=False, bloom=0.75,
+                scan=False, glitch=True, streak=(254, 128, 25), bokeh=[(250, 189, 47), (211, 134, 155)]),
+        cam_k=0.88, shake=1.1, ab=1.3, speed=11,
+        shots=[("medium", 0), ("close", 1), ("pull", -1), ("push", 1), ("wide", 0), ("close", -1)]),
 }
 
 
-# ======================================================================
-#  INPUT: lirik + musik
-# ======================================================================
 TIME_RE = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
+WSTAMP_RE = re.compile(r"<(\d+):(\d+(?:[.:]\d+)?)>")
 META_RE = re.compile(r"^\[[A-Za-z]+:.*\]$")
+
+
+def _sec(mm, ss):
+    return int(mm) * 60 + float(ss.replace(":", "."))
 
 
 def parse_lyrics(path):
@@ -497,36 +776,81 @@ def parse_lyrics(path):
             if not raw:
                 continue
             stamps = TIME_RE.findall(raw)
-            text = re.sub(r"<\d+:\d+(?:\.\d+)?>", "", TIME_RE.sub("", raw)).strip()
-            if not stamps:
-                if META_RE.match(raw):
-                    continue
-                if text:
-                    entries.append((None, text))
+            if not stamps and META_RE.match(raw):
                 continue
-            if not text:
+            rest = TIME_RE.sub("", raw).strip()
+            parts = WSTAMP_RE.split(rest)
+            toks, end = [], None
+            for w in parts[0].split():
+                toks.append((w, None))
+            for k in range(1, len(parts), 3):
+                t = _sec(parts[k], parts[k + 1])
+                seg = parts[k + 2].split()
+                if not seg:
+                    end = t
+                for j, w in enumerate(seg):
+                    toks.append((w, t if j == 0 else None))
+            if not toks:
                 continue
-            for mm, ss in stamps:
-                entries.append((int(mm) * 60 + float(ss.replace(":", ".")), text))
+            text = " ".join(w for w, _ in toks)
+            if stamps:
+                base = _sec(*stamps[0])
+                for st in stamps:
+                    d = _sec(*st) - base
+                    entries.append({"text": text, "start": base + d, "end": None if end is None else end + d,
+                                    "tok": [(w, None if t is None else t + d) for w, t in toks]})
+            else:
+                first = next((t for _, t in toks if t is not None), None)
+                entries.append({"text": text, "start": first, "end": end, "tok": toks})
     if not entries:
-        return [], None
-    if all(t is None for t, _ in entries):
-        return [t for _, t in entries], None
-    last, fixed = 0.0, []
-    for t, text in entries:
-        if t is None:
-            t = last + 3.0
-        fixed.append((t, text))
-        last = t
-    fixed.sort(key=lambda e: e[0])
-    return [t for _, t in fixed], [t for t, _ in fixed]
+        return [], False
+    if all(e["start"] is None for e in entries):
+        return entries, False
+    last = 0.0
+    for e in entries:
+        if e["start"] is None:
+            e["start"] = last + 3.0
+        last = e["start"]
+    entries.sort(key=lambda e: e["start"])
+    return entries, True
+
+
+def entry_words(e):
+    tok = list(e["tok"])
+    if tok and tok[0][0].startswith("="):
+        first = tok[0][0][1:]
+        tok = ([(first, tok[0][1])] if first else []) + tok[1:]
+        return [(w.lower(), t) for w, t in tok] or [("...", None)]
+    out = []
+    for w, t in tok:
+        c = re.sub(r"[\W_]", "", w)
+        if c:
+            out.append((c.lower(), t))
+    return out or [("...", None)]
+
+
+def word_spans(code, words):
+    low, pos, starts = code.lower(), 0, []
+    for w in words:
+        k = low.find(w, pos)
+        if k < 0:
+            starts.append(None)
+        else:
+            starts.append(k)
+            pos = k + len(w)
+    prev = 0
+    for i, s in enumerate(starts):
+        if s is None:
+            starts[i] = prev
+        prev = starts[i]
+    return starts
 
 
 def find_lyrics(arg):
     if arg:
         return arg if os.path.exists(arg) else None
     for d in (os.getcwd(), BASE_DIR):
-        for name in ("lyrics.txt", "lirik.txt"):
+        for name in ("lirik.txt", "lyrics.txt"):
             p = os.path.join(d, name)
             if os.path.exists(p):
                 return p
@@ -542,52 +866,34 @@ def find_music(arg):
         except OSError:
             continue
         audio = [n for n in names if os.path.splitext(n)[1].lower() in AUDIO_EXT
-                 and not n.endswith(".ogg")]
-        pref = [n for n in audio if os.path.splitext(n)[0].lower() in ("music", "lagu", "song", "audio")]
+                 and not n.endswith("_conv.ogg")]
+        pref = [n for n in audio if os.path.splitext(n)[0].lower() in ("musik", "music", "lagu", "song", "audio")]
         for n in pref + audio:
             return os.path.join(d, n)
     return None
 
 
-# ======================================================================
-#  TEKSTUR
-# ======================================================================
-def make_bg(w, h, top, bottom):
-    surf = pygame.Surface((w, h))
-    for y in range(h):
-        t = y / max(1, h - 1)
-        pygame.draw.line(surf, tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3)),
-                         (0, y), (w, y))
-    return surf
-
-
 def make_vignette(w, h):
-    n = 48
+    n = 64
     small = pygame.Surface((n, n), pygame.SRCALPHA)
     for y in range(n):
         for x in range(n):
-            nx, ny = (x - (n - 1) / 2) / (n / 2), (y - (n - 1) / 2) / (n / 2)
-            r = math.hypot(nx, ny) / 1.25
-            small.set_at((x, y), (0, 0, 0, int(clamp(r ** 2.4 * 215, 0, 235))))
+            nx = (x - (n - 1) / 2) / (n / 2)
+            ny = (y - (n - 1) / 2) / (n / 2)
+            r = math.hypot(nx, ny) / 1.22
+            a = clamp(r ** 1.85 * 235, 0, 245)
+            side = abs(nx)
+            a = max(a, clamp((side - 0.38) / 0.55, 0, 1) ** 1.35 * 210)
+            vert = abs(ny)
+            a = max(a, clamp((vert - 0.62) / 0.40, 0, 1) ** 1.5 * 120)
+            small.set_at((x, y), (0, 0, 0, int(a)))
     return pygame.transform.smoothscale(small, (w, h))
 
 
-def make_radial(color, size):
-    n = 64
-    small = pygame.Surface((n, n))
-    for y in range(n):
-        for x in range(n):
-            r = math.hypot(x - n / 2, y - n / 2) / (n / 2)
-            f = clamp(1 - r, 0, 1) ** 2
-            small.set_at((x, y), tuple(int(c * f) for c in color))
-    return pygame.transform.smoothscale(small, (size, size))
-
-
-def make_soft_circle(color, radius):
-    surf = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-    for k in range(radius, 0, -2):
-        a = int(255 * (1 - k / radius) ** 1.4 * 0.55)
-        pygame.draw.circle(surf, (*color, a), (radius, radius), k)
+def make_scanlines(w, h):
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    for y in range(0, h, 3):
+        pygame.draw.line(surf, (0, 0, 0, 75), (0, y), (w, y))
     return surf
 
 
@@ -600,53 +906,148 @@ def make_streak(h, color):
     return pygame.transform.rotozoom(surf, -7, 1.0)
 
 
-def make_flower(color, size=200):
-    surf = pygame.Surface((size, size), pygame.SRCALPHA)
-    c = size / 2
-    for k in range(12):
-        ang = math.radians(k * 30)
-        pts = []
-        for j in range(24):
-            u = j / 24 * 2 * math.pi
-            lx, ly = 46 + 38 * math.cos(u), 13 * math.sin(u)
-            pts.append((c + lx * math.cos(ang) - ly * math.sin(ang),
-                        c + lx * math.sin(ang) + ly * math.cos(ang)))
-        pygame.draw.polygon(surf, (*color, 255), pts, 2)
-    pygame.draw.circle(surf, (*color, 255), (int(c), int(c)), 5, 2)
-    return surf
+def project_3d_frame(src, dst, pitch_deg, roll_deg, bg_col):
+    """Proyeksi 3D objek UI terhadap pivot tepat di tengah layar (W/2, H/2).
+
+    pitch_deg > 0 mencondongkan bagian atas interface ke belakang (menjauh),
+    sehingga bagian atas VS Code & baris teks sebelumnya terlihat dalam perspektif 3D,
+    sementara titik tengah (teks yang sedang diketik) tetap terkunci di (W/2, H/2).
+    """
+    W, H = dst.get_size()
+    dst.fill(bg_col)
+
+    if abs(pitch_deg) < 0.35 and abs(roll_deg) < 0.25:
+        sw, sh = src.get_size()
+        dst.blit(src, (W // 2 - sw // 2, H // 2 - sh // 2))
+        return
+
+    if abs(roll_deg) >= 0.25:
+        plane = pygame.transform.rotozoom(src, roll_deg, 1.0)
+    else:
+        plane = src
+
+    pw, ph = plane.get_size()
+    if abs(pitch_deg) < 0.35:
+        dst.blit(plane, (W // 2 - pw // 2, H // 2 - ph // 2))
+        return
+
+    alpha = math.radians(clamp(pitch_deg, -36.0, 36.0))
+    cos_a = math.cos(alpha)
+    sin_a = math.sin(alpha)
+    tan_a = sin_a / max(1e-4, cos_a)
+    D = H * 1.15
+    strip_h = 3 if H < 900 else 4
+    half_h = H * 0.5
+    half_w = W * 0.5
+    cx_p = pw * 0.5
+    cy_p = ph * 0.5
+
+    for dy in range(0, H, strip_h):
+        h_out = min(strip_h, H - dy)
+        ys0 = dy - half_h
+        ys1 = ys0 + h_out
+        ys_mid = 0.5 * (ys0 + ys1)
+
+        scale = 1.0 + (ys_mid * tan_a) / D
+        if scale <= 0.08:
+            continue
+
+        denom0 = D * cos_a + ys0 * sin_a
+        denom1 = D * cos_a + ys1 * sin_a
+        if denom0 <= 1e-3 or denom1 <= 1e-3:
+            continue
+
+        v0 = (ys0 * D) / denom0
+        v1 = (ys1 * D) / denom1
+        sy0 = int(math.floor(cy_p + min(v0, v1)))
+        sy1 = int(math.ceil(cy_p + max(v0, v1)))
+        if sy1 <= 0 or sy0 >= ph:
+            continue
+        sy0 = max(0, sy0)
+        sy1 = min(ph, sy1)
+        sh = max(1, sy1 - sy0)
+
+        vis_w = int(math.ceil(W / scale)) + 4
+        sx0 = max(0, int(math.floor(cx_p - vis_w * 0.5)))
+        sx1 = min(pw, int(math.ceil(cx_p + vis_w * 0.5)))
+        sw = sx1 - sx0
+        if sw <= 0:
+            continue
+
+        sub = plane.subsurface((sx0, sy0, sw, sh))
+        dw = max(1, int(round(sw * scale)))
+        scaled = pygame.transform.scale(sub, (dw, h_out))
+        dx = int(round(half_w - (cx_p - sx0) * scale))
+        dst.blit(scaled, (dx, dy))
 
 
-def make_scanlines(w, h):
-    surf = pygame.Surface((w, h), pygame.SRCALPHA)
-    for y in range(0, h, 3):
-        pygame.draw.line(surf, (0, 0, 0, 75), (0, y), (w, y))
-    return surf
+TITLE_H, STATUS_H, TAB_H, CRUMB_H, ACT_W = 32, 26, 38, 26, 54
+GIT_ADD, GIT_MOD = (87, 166, 74), (28, 151, 234)
+FILE_COL = {"js": (241, 224, 90), "rs": (222, 165, 132), "hs": (140, 110, 200), "sql": (218, 218, 218),
+            "lisp": (63, 182, 139), "ex": (160, 110, 190), "asm": (150, 150, 150), "json": (203, 203, 65),
+            "md": (66, 165, 245), "mp3": (200, 120, 220), "txt": (160, 160, 160), "lock": (150, 150, 150),
+            "git": (240, 90, 60)}
+FILE_LBL = {"js": "JS", "rs": "RS", "hs": "Hs", "sql": "SQ", "lisp": "Li", "ex": "Ex", "asm": "As",
+            "json": "{}", "md": "Md", "mp3": "Mp", "txt": "Tx", "lock": "Lk", "git": "G"}
 
 
-# ======================================================================
-#  APLIKASI
-# ======================================================================
+def kind_of(name):
+    ext = os.path.splitext(name)[1].lower()
+    return {".js": "js", ".rs": "rs", ".hs": "hs", ".sql": "sql", ".lisp": "lisp", ".asd": "json",
+            ".ex": "ex", ".exs": "ex", ".asm": "asm", ".inc": "asm", ".json": "json", ".toml": "json",
+            ".yaml": "json", ".md": "md", ".mp3": "mp3", ".txt": "txt", ".lock": "lock",
+            ".ld": "lock"}.get(ext, "json" if name in ("Makefile", "cabal.project") else "txt")
+
+
 class App:
-    def __init__(self, th, num, texts, times, music, offset, loop, fullscreen):
+    _FP = {}
+
+    def __init__(self, th, num, entries, timed, music, offset, loop, fullscreen, size):
         pygame.init()
-        self.th, self.num = th, num
-        self.texts = texts
-        self.tokens = [codify(th, i, t) for i, t in enumerate(texts)]
-        self.code = ["".join(s for s, _ in tk) for tk in self.tokens]
-        self.times = times
-        self.offset = offset
-        self.loop = loop
-        self.fullscreen = fullscreen
-        self.cache = {}
+        self.th, self.num, self.ui = th, num, th["ui"]
+        hdrs = HEADERS.get(num, [])
+        header_entries = []
+        for h in hdrs:
+            if not h.strip():
+                header_entries.append({"text": "=", "start": -10.0, "end": -9.0, "tok": [("=", None)]})
+            else:
+                header_entries.append({"text": "=" + h, "start": -10.0, "end": -9.0, "tok": [(h, None)]})
+        self.header_count = len(header_entries)
+        self.entries = header_entries + entries
+        self.timed = timed
+        self.offset, self.loop = offset, loop
+        self.fullscreen, self.win_size = fullscreen, size
+        self.fonts, self.tcache, self.lcache, self.mcache, self.mm = {}, {}, {}, {}, None
         flags = pygame.FULLSCREEN if fullscreen else pygame.RESIZABLE
-        self.screen = pygame.display.set_mode((0, 0) if fullscreen else WINDOW_SIZE, flags)
-        pygame.display.set_caption(f"cine.py - typ {num}: {th['name']}")
+        self.screen = pygame.display.set_mode((0, 0) if fullscreen else size, flags)
+        self.target = self.screen
+        pygame.display.set_caption(f"cine.py - T{num}: {th['name']}")
         self.clock = pygame.time.Clock()
-        self.on_resize()
+        self.ascii_ops = False
+        self.dt = 1 / FPS
+        self.tokens = []
+        skip = {th["pal"]["str"], th["pal"]["comment"]}
+        for i, e in enumerate(self.entries):
+            tk = codify(th, i, e["text"])
+            if th["brackets"]:
+                tk = colorize_brackets(tk, skip)
+            self.tokens.append(tk)
+        self.refresh_code()
+        self.sched_ready = False
         self.audio_ok = self.setup_audio(music) if music else False
+        self.streaks = []
+        self.prev_frame = None
+        self.vz = self.vcx = self.vcy = 0.0
+        self.roll = 0.0
+        self.orbit_a = 0.0
+        self.tilt = 0.0
+        self.vtilt = 0.0
+        self.on_resize()
         self.restart()
 
-    # ---------- audio ----------
+    def refresh_code(self):
+        self.code = ["".join(s for s, _ in tk) for tk in self.tokens]
+
     def setup_audio(self, path):
         try:
             pygame.mixer.init()
@@ -677,12 +1078,9 @@ class App:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, out])
         return out if os.path.exists(out) else None
 
-    # ---------- aset ----------
-    _FP = {}
-
     @staticmethod
-    def load_font(size, spec=None):
-        names, bold, italic, need = spec or (DEFAULT_FONTS, False, False, "")
+    def load_font(size, spec):
+        names, bold, italic, need = spec
         f = None
         for n in names.split(","):
             n = n.strip()
@@ -717,382 +1115,1032 @@ class App:
             pass
         return f
 
+    def get_font(self, kind, px):
+        px = max(4, int(px))
+        key = (kind, px)
+        f = self.fonts.get(key)
+        if f is None:
+            spec = self.th["font"]
+            if kind == "mono":
+                f = self.load_font(px, spec)
+            elif kind == "monor":
+                f = self.load_font(px, (spec[0], False, False, ""))
+            elif kind == "uib":
+                f = self.load_font(px, (UI_FONTS, True, False, ""))
+            else:
+                f = self.load_font(px, (UI_FONTS, False, False, ""))
+            self.fonts[key] = f
+        return f
+
+    def measure(self, s, kind, size):
+        key = (s, kind, int(round(size)))
+        w = self.mcache.get(key)
+        if w is None:
+            w = self.get_font(kind, int(round(size))).size(s)[0]
+            if len(self.mcache) > 4000:
+                self.mcache.clear()
+            self.mcache[key] = w
+        return w
+
     def on_resize(self):
         th = self.th
-        w, h = self.screen.get_size()
-        size = max(16, int(min(w, h * 0.56) / 12 * th["scale"]))
-        spec = th["font"]
-        self.font = self.load_font(size, spec)
-        self.small = self.load_font(max(10, int(size * 0.62)), (spec[0], False, False, ""))
-        self.fh = self.font.get_height()
-        self.PAD = 12
-        self.LH = int(self.fh * th["lh"])
-        self.line_h = self.fh + self.PAD * 2
-        self.char_w = self.font.size("M")[0]
-        need = spec[3]
-        if need and not getattr(self, "ascii_ops", False) and not has_glyphs(self.font, need):
+        W, H = self.screen.get_size()
+        self.W, self.H = W, H
+        # Canvas overscan agar objek VS Code 3D yang condong ke belakang & miring tidak terpotong
+        self.CW = int(2 * (0.72 * W + 0.18 * H)) + 32
+        self.CH = int(2 * (0.14 * W + 0.88 * H)) + 32
+        self.canvas = pygame.Surface((self.CW, self.CH), pygame.SRCALPHA)
+        self.target = self.canvas
+        self.TW, self.TH = self.CW, self.CH
+
+        self.k0 = H / DH
+        self.DW = DH * W / H
+        self.mono_d = int(20 * th["scale"])
+        self.nsize = int(self.mono_d * 0.9)
+        self.LH = int(self.mono_d * 1.5)
+        self.dfont = self.get_font("mono", self.mono_d)
+        self.cw = self.dfont.size("M")[0]
+        need = th["font"][3]
+        if need and not self.ascii_ops and not has_glyphs(self.dfont, need):
             self.ascii_ops = True
             print("[FONT] font tidak punya simbol ligatur -> pakai ASCII (\\ -> <- => /=)")
             self.tokens = [[(t.translate(ASCII_OPS), c) for t, c in tk] for tk in self.tokens]
-            self.code = ["".join(s for s, _ in tk) for tk in self.tokens]
-        digits = max(2, len(str(len(self.code))))      # nomor baris ala VS Code, rata kanan
-        gw = self.small.size("0")[0]
-        self.NUMTXT_W = gw * digits
-        self.NUM_W = int(gw * (digits + 2.2))
-        self.cache.clear()
+            self.refresh_code()
+            self.sched_ready = False
+        if not self.sched_ready:
+            self.build_schedule()
+        self.layout()
+        self.tcache.clear()
+        self.lcache.clear()
+        self.mm = None
+        fx = th["fx"]
+        self.vig = make_vignette(W, H)
+        self.scan = make_scanlines(W, H) if fx.get("scan") else None
+        self.streak_img = make_streak(int(H * 1.5), fx["streak"]) if fx.get("streak") else None
 
-        self.bg = make_bg(w, h, *th["bg"])
-        self.vig = make_vignette(w, h)
-        self.glow_a = make_radial(th["glow1"], int(w * 1.5))
-        self.glow_b = make_radial(th["glow2"], int(w * 1.1))
-        self.streak_img = make_streak(int(h * 1.5), th["streak"]) if th["streak"] else None
-        self.flower_img = make_flower(th["flower"]) if th["flower"] else None
-        self.tex = [make_soft_circle(c, 40) for c in th["bokeh"]]
-        self.scan = make_scanlines(w, h) if th["scan"] else None
-        self.dense = self.make_dense(w, h) if FX["dense_code"] else None
-        rnd = random.Random(3)
-        self.particles = [{
-            "x": rnd.uniform(0, w), "y": rnd.uniform(0, h),
-            "vy": rnd.uniform(-14, -4), "s": rnd.uniform(0.5, 1.6),
-            "tex": rnd.randrange(len(self.tex)), "a": rnd.uniform(40, 110),
-            "ph": rnd.uniform(0, 6.28)} for _ in range(14)]
 
-    def make_dense(self, w, h):
-        W, H = int(w * 1.4), int(h * 1.4)
-        surf = pygame.Surface((W, H), pygame.SRCALPHA)
-        f = self.load_font(max(9, int(self.fh * 0.36)), self.th["font"])
-        rnd = random.Random(7)
-        row_h = int(f.get_height() * 1.3)
-        toks = self.tokens or [[("...", (120, 120, 120))]]
-        for r in range(H // row_h):
-            x = rnd.randint(0, 40)
-            for text, color in rnd.choice(toks):
-                s = f.render(text, True, color)
-                surf.blit(s, (x, r * row_h))
-                x += s.get_width()
-        return surf
+    def layout(self):
+        DW = self.DW
+        L = NS()
+        L.title_h, L.status_h, L.tab_h, L.crumb_h, L.act_w = TITLE_H, STATUS_H, TAB_H, CRUMB_H, ACT_W
+        L.side_w = 300 if DW >= 1150 else 0
+        L.mm_w = 150 if DW >= 950 else 0
+        L.panel_h = 230 if DW >= 1150 else 200
+        L.side_x = L.act_w
+        L.ed_x = L.act_w + L.side_w
+        L.ed_w = DW - L.ed_x
+        L.tab_y = L.title_h
+        L.crumb_y = L.tab_y + L.tab_h
+        L.ed_y = L.crumb_y + L.crumb_h
+        L.panel_y = DH - L.status_h - L.panel_h
+        L.ed_h = L.panel_y - L.ed_y
+        L.status_y = DH - L.status_h
+        digits = max(2, len(str(len(self.code))))
+        self.gw = self.get_font("monor", self.nsize).size("0")[0] * digits
+        L.gut_w = self.gw + 58
+        L.text_x = L.ed_x + L.gut_w + 6
+        L.vis = max(4, int(L.ed_h / self.LH))
+        self.L = L
 
-    # ---------- state ----------
+    def build_schedule(self):
+        th = self.th
+        self.kf_t, self.kf_c, self.t0, self.diag = [], [], [], []
+        t_free = 1.0
+        hc = getattr(self, "header_count", 0)
+        for i, e in enumerate(self.entries):
+            code = self.code[i]
+            Lc = len(code)
+            if i < hc:
+                kt, kc = [-99.0, -98.0], [Lc, Lc]
+            elif self.timed:
+                kt, kc = self.line_keyframes(i, e, code)
+            else:
+                dur = max(0.5, Lc / th["speed"])
+                kt, kc = [t_free, t_free + dur], [0, Lc]
+                t_free += dur + 1.1
+            for j in range(1, len(kt)):
+                kt[j] = max(kt[j], kt[j - 1])
+                kc[j] = max(kc[j], kc[j - 1])
+            self.kf_t.append(kt)
+            self.kf_c.append(kc)
+            self.t0.append(kt[0])
+            h = (i * 31 + Lc * 7 + 5) % 11
+            d = None
+            if i >= hc and h in (2, 7):
+                kind, msg = th["diag"][0 if h == 2 else 1]
+                w = [x for x, _ in entry_words(e)]
+                msg = msg.replace("aku", w[0]).replace("masih", w[1] if len(w) > 1 else w[0])
+                d = (kind, msg)
+            self.diag.append(d)
+        self.t0r, m = [], -1e9
+        for t in self.t0:
+            m = max(m, t)
+            self.t0r.append(m)
+        ends = [k[-1] for i, k in enumerate(self.kf_t) if i >= hc]
+        self.song_end = max(ends) if ends else 0.0
+        self.sched_ready = True
+
+    def line_keyframes(self, i, e, code):
+        Lc = len(code)
+        ls = e["start"]
+        nxt = self.entries[i + 1]["start"] if i + 1 < len(self.entries) else ls + 4.0
+        words = entry_words(e)
+        ws = [w for w, _ in words]
+        tw = [t for _, t in words]
+        if all(t is None for t in tw):
+            dur = (e["end"] - ls) if (e["end"] is not None and e["end"] > ls) else clamp(nxt - ls - 0.25, 0.4, 4.5)
+            return [ls, ls + clamp(min(dur, Lc / 6.0), 0.3, 6.0)], [0, Lc]
+        starts = word_spans(code, ws)
+        nw = len(ws)
+        if tw[0] is None:
+            tw[0] = ls
+        known = [k for k, t in enumerate(tw) if t is not None]
+        for k in range(nw):
+            if tw[k] is None:
+                prev = max(j for j in known if j < k)
+                after = [j for j in known if j > k]
+                if after:
+                    j = after[0]
+                    tw[k] = tw[prev] + (tw[j] - tw[prev]) * (k - prev) / (j - prev)
+                else:
+                    tw[k] = tw[prev] + 0.35 * (k - prev)
+        for k in range(1, nw):
+            tw[k] = max(tw[k], tw[k - 1])
+        end = tw[-1] + clamp(nxt - tw[-1] - 0.2, 0.3, 1.2)
+        if e["end"] is not None and e["end"] > tw[-1]:
+            end = e["end"]
+        kt, kc = [], []
+        pre = starts[0]
+        if pre > 0:
+            kt.append(tw[0] - min(0.3, 0.05 + pre * 0.04))
+            kc.append(0)
+        kt.append(tw[0])
+        kc.append(pre)
+        for k in range(nw):
+            cs = starts[k]
+            ce = starts[k + 1] if k + 1 < nw else Lc
+            t0 = tw[k]
+            gap = (tw[k + 1] if k + 1 < nw else end) - t0
+            d = clamp((ce - cs) / 20.0, 0.04, max(0.05, gap * 0.9))
+            kt += [t0, t0 + d]
+            kc += [cs, ce]
+        return kt, kc
+
+    def typed_at(self, i, now):
+        if i < getattr(self, "header_count", 0):
+            return float(len(self.code[i]))
+        ts, cs = self.kf_t[i], self.kf_c[i]
+        if now <= ts[0]:
+            return 0.0
+        if now >= ts[-1]:
+            return float(cs[-1])
+        j = bisect.bisect_right(ts, now)
+        a, b = ts[j - 1], ts[j]
+        return cs[j - 1] + (cs[j] - cs[j - 1]) * ((now - a) / max(1e-6, b - a))
+
     def restart(self):
-        self.idx = 0
-        self.last_idx = -1
-        self.typed = 0.0
-        self.wait = 0.0
-        self.scroll = 0.0
-        self.paused = False
-        self.finished = False
-        self.t = 0.0
-        self.song_t = 0.0
-        self.zoom = 1.0
-        self.roll = 0.0
-        self.cam_x = 0.45 * self.screen.get_width()
-        self.cam_y = 0.0
+        self.idx, self.last_idx, self.last_ti = 0, -1, 0
+        self.typed, self.typing, self.until_next = 0.0, False, 99.0
+        self.song_t = self.now = self.t = 0.0
+        self.paused = self.finished = False
+        self.scr = 0.0
+        self.z = 1.0
+        L = self.L
+        self.cx, self.cy = L.text_x, L.ed_y + 6 + self.LH / 2
         self.sway = (0.0, 0.0)
-        self.punch = 0.0
-        self.shake = 0.0
-        self.idle = 0.0
-        self.end_t0 = None
+        self.punch = self.shake = self.glitch = self.idle = 0.0
+        self.new_chars, self.ring_req = 0, False
         self.streaks = []
-        self.flowers = []
+        self.roll = 0.0
+        self.orbit_a = 0.0
+        self.tilt = 14.0
+        self.vtilt = 0.0
+        self.vz = 0.0
+        self.vcx = self.vcy = 0.0
+        self.parallax = 0.0
+        self.slow_t = 0.0
+        self.cps = 0.0
         if self.audio_ok:
             pygame.mixer.music.play()
 
-    def is_typing(self):
-        return not self.finished and self.typed < len(self.code[self.idx])
+    def advance_clock(self, dt):
+        if self.paused:
+            return
+        if self.timed and self.audio_ok and pygame.mixer.music.get_busy():
+            pos = pygame.mixer.music.get_pos()
+            if pos >= 0:
+                self.song_t = pos / 1000.0
+                return
+        self.song_t += dt
 
     def update(self, dt):
+        self.dt = dt
         self.t += dt
-        self.update_fx(dt)
-        if self.paused or self.finished:
-            return
-        if self.times:
-            self.update_timed(dt)
-            return
-        line = self.code[self.idx]
-        if self.typed < len(line):
-            self.typed = min(len(line), self.typed + dt * self.th["speed"] * random.uniform(0.6, 1.4))
-            return
-        self.wait += dt
-        if self.wait >= 1.1:
-            self.wait = 0.0
-            if self.idx + 1 < len(self.code):
-                self.idx += 1
-                self.typed = 0.0
-            elif self.loop:
-                self.restart()
-            else:
-                self.finished = True
-
-    def update_timed(self, dt):
-        pos = -1
-        if self.audio_ok:
-            pos = pygame.mixer.music.get_pos()
-        if pos >= 0:
-            self.song_t = pos / 1000.0
-        else:
-            self.song_t += dt
+        self.advance_clock(dt)
         now = self.song_t + self.offset
-        T = self.times
-        i = 0
-        while i + 1 < len(T) and T[i + 1] <= now:
-            i += 1
-        self.idx = i
-        nxt = T[i + 1] if i + 1 < len(T) else T[i] + 3.0
-        dur = clamp(nxt - T[i] - 0.25, 0.4, 4.5)
-        speed = max(len(self.code[i]) / dur, 6)
-        self.typed = min(len(self.code[i]), max(0.0, (now - T[i]) * speed))
-        if now > T[-1] + 4.0 and self.loop:
-            self.restart()
-        elif now > T[-1] + 4.0 and not (self.audio_ok and pygame.mixer.music.get_busy()):
-            self.finished = True
+        self.now = now
+        n = len(self.code)
+        idx = max(0, bisect.bisect_right(self.t0r, now) - 1)
+        self.idx = idx
+        self.typed = self.typed_at(idx, now)
+        self.typing = (not self.paused) and self.t0[idx] <= now < self.kf_t[idx][-1]
+        self.until_next = (self.t0[idx + 1] - now) if idx + 1 < n else 99.0
+        if now > self.song_end + 4.0 and not self.finished:
+            if self.loop:
+                self.restart()
+                return
+            if not (self.audio_ok and pygame.mixer.music.get_busy()):
+                self.finished = True
+        ti = int(self.typed)
+        if idx == self.last_idx and self.typing and ti > self.last_ti:
+            self.new_chars += min(3, ti - self.last_ti)
+        self.last_ti = ti
+        prev = self.typed_at(idx, now - 0.8)
+        self.cps = max(0.0, self.typed - prev) / 0.8
+        if self.typing and self.cps < SUGGEST_MAX_CPS:
+            self.slow_t += dt
+        else:
+            self.slow_t = 0.0
+        self.update_fx(dt)
 
-    # ---------- kamera & efek ----------
-    def shot_targets(self):
-        mode, roll_t = self.th["shots"][self.idx % len(self.th["shots"])]
-        p = self.typed / max(1, len(self.code[self.idx]))
-        z = {"close": 1.75, "medium": 1.45, "wide": 1.25}.get(mode)
-        if z is None:
-            z = 1.9 - 0.5 * p if mode == "pull" else 1.25 + 0.5 * p
-        return z, roll_t
-
-    def full_w(self, i):
-        return self.line_surface(i, len(self.code[i]), False)[0].get_width()
-
-    def fit_zoom(self):
-        """Zoom maksimum supaya baris aktif (dan baris di atasnya) muat penuh di layar."""
-        W = self.screen.get_width()
-        fw = max(self.full_w(j) for j in (self.idx, self.idx - 1) if j >= 0)
-        return 0.86 * W / fw
+    def _smooth_damp(self, current, target, velocity, smooth_time, dt, max_speed=1e9):
+        smooth_time = max(0.0001, smooth_time)
+        omega = 2.0 / smooth_time
+        x = omega * dt
+        exp = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x)
+        change = current - target
+        max_change = max_speed * smooth_time
+        change = clamp(change, -max_change, max_change)
+        target = current - change
+        temp = (velocity + omega * change) * dt
+        new_vel = (velocity - omega * temp) * exp
+        output = target + (change + temp) * exp
+        if (target - current > 0) == (output > target):
+            output = target
+            new_vel = 0.0
+        return output, new_vel
 
     def update_fx(self, dt):
-        W, H = self.screen.get_size()
-        k = self.th["cam_k"]
-        self.idle = 0.0 if self.is_typing() else self.idle + dt   # lama jeda (detik)
+        # Efek 3D motion typography pada objek interface VS Code:
+        #   - Condong ke belakang (pitch > 0) -> bagian atas VS Code & teks sebelumnya terlihat jelas
+        #   - Miring kiri / kanan (roll) -> gerakan dinamis sinematik
+        #   - Pivot 3D + fokus kamera SELALU tepat di tengah teks yang sedang ditulis
+        L, DW = self.L, self.DW
+        self.idle = 0.0 if self.typing else self.idle + dt
         if self.idx != self.last_idx:
             self.last_idx = self.idx
             self.on_new_line()
-        self.scroll += (self.idx - self.scroll) * min(1.0, dt * 6)
-        self.punch = max(0.0, self.punch - dt * 3.0)
-        self.shake = max(0.0, self.shake - dt * 4.0)
 
-        zt, rt = self.shot_targets()
-        pause = self.idle > 0.7 or self.finished
-        if pause:                                  # jeda: zoom out sebentar, seluruh baris kelihatan
-            zt = min(0.85, self.fit_zoom())
-        self.zoom += (zt - self.zoom) * min(1.0, dt * 3.2 * k)
-        self.roll += (rt * 0.5 - self.roll) * min(1.0, dt * 2.5 * k)
+        self.punch = max(0.0, self.punch - dt * 1.6)
+        self.shake = max(0.0, self.shake - dt * 2.2)
+        self.glitch = max(0.0, self.glitch - dt)
 
-        z = max(0.1, self.zoom)
-        if pause:
-            cx_t = 0.45 * W / z                    # tepi kiri teks di margin kiri layar
-        else:                                      # mengetik: kamera dekat, ikut kursor
-            _, x_end = self.line_surface(self.idx, self.typed, True)
-            cx_t = max(0.45 * W / z, x_end - 0.18 * W / z)
-        self.cam_x += (cx_t - self.cam_x) * min(1.0, dt * 7)
-        self.cam_y = self.scroll * self.LH + self.line_h / 2
-
+        pause = self.finished or (self.idle > 1.1 and self.until_next > 1.0)
         t = self.t
-        sh = self.shake * self.th["shake"] if FX["shake"] else 0
-        self.sway = (math.sin(t * 0.9) * 5 + math.sin(t * 1.7) * 2.5 + random.uniform(-1, 1) * sh * 9,
-                     math.cos(t * 0.7) * 4 + math.sin(t * 2.1) * 2 + random.uniform(-1, 1) * sh * 9)
+
+        cycle = 8.5
+        u = (t % cycle) / cycle
+
+        def pulse(x, a, b):
+            if x < a or x > b:
+                return 0.0
+            local = (x - a) / max(1e-6, b - a)
+            return 0.5 - 0.5 * math.cos(local * 2.0 * math.pi)
+
+        def plateau(x, a, b, c, d):
+            if x <= a or x >= d:
+                return 0.0
+            if x < b:
+                return 0.5 - 0.5 * math.cos(((x - a) / max(1e-6, b - a)) * math.pi)
+            if x <= c:
+                return 1.0
+            return 0.5 + 0.5 * math.cos(((x - c) / max(1e-6, d - c)) * math.pi)
+
+        back = plateau(u, 0.00, 0.14, 0.58, 0.74)  # condong ke belakang cukup lama untuk miring kiri-kanan
+        left = pulse(u, 0.10, 0.39)                 # miring kiri saat sudah condong ke belakang
+        right = pulse(u, 0.39, 0.68)                # bergantian miring kanan saat masih condong ke belakang
+        push = pulse(u, 0.72, 0.96)                 # masuk dekat ke teks aktif
+
+        if pause:
+            back, left, right, push = 0.65, 0.0, 0.0, 0.0
+
+        # Sudut 3D (derajat): condong ke belakang + miring kiri/kanan bergantian
+        target_tilt = 12.0 + back * 22.0 - push * 6.0 + math.sin(t * 0.45) * 2.0
+        target_roll = left * (-10.5) + right * 10.5 + math.sin(t * 0.35) * 1.5
+        if pause:
+            target_tilt = 24.0
+            target_roll = math.sin(t * 0.85) * 6.5
+
+        self.tilt, self.vtilt = self._smooth_damp(self.tilt, target_tilt, self.vtilt, 0.45, dt, max_speed=90.0)
+        self.roll += (target_roll - self.roll) * min(1.0, 1.0 - math.exp(-dt * 2.8))
+
+        # Scroll editor: geser halus mengikuti baris aktif agar baris di atas tetap terbaca
+        if self.z < 1.35:
+            target_scr = max(0.0, self.idx - L.vis * 0.68)
+        else:
+            target_scr = max(0.0, self.idx - L.vis * 0.58)
+        self.scr += (target_scr - self.scr) * min(1.0, 1.0 - math.exp(-dt * 4.5))
+
+        # Zoom kamera: kasih zoom sedikit saat condong ke belakang
+        if pause:
+            zt = 1.15
+        else:
+            base = min(ZOOM_TYPE * 0.92, DW / (self.cw * 21))
+            zt = base * (1.0 + 0.14 * back + 0.22 * push)
+            zt *= 1.0 + 0.03 * math.sin(t * 0.5)
+            zt = clamp(zt, 1.15, 6.5)
+
+        z_smooth = 0.38 if self.typing else 0.55
+        self.z, self.vz = self._smooth_damp(self.z, zt, self.vz, z_smooth, dt, max_speed=6.5)
+        if pause and abs(self.z - 1.05) < 0.005:
+            self.z, self.vz = 1.05, 0.0
+
+        # Posisi caret / teks yang sedang ditulis di dunia editor
+        code = self.code[self.idx] if self.idx < len(self.code) else ""
+        n = int(self.typed)
+        fx = L.text_x + self.dfont.size(code[:n])[0]
+        fy = L.ed_y + 6 + (self.idx - self.scr) * self.LH + self.LH / 2
+
+        # Kamera SELALU mengunci tepat ke (fx, fy) tanpa offset miring ke samping/atas
+        smooth_p = 0.07 if self.typing else 0.14
+        self.cx, self.vcx = self._smooth_damp(self.cx, fx, self.vcx, smooth_p, dt, max_speed=3200.0)
+        self.cy, self.vcy = self._smooth_damp(self.cy, fy, self.vcy, smooth_p, dt, max_speed=3200.0)
+
+        self.sway = (0.0, 0.0)
 
     def on_new_line(self):
-        W, H = self.screen.get_size()
-        self.punch = 1.0
-        self.shake = 1.0
-        if self.idx == len(self.code) - 1 and self.idx > 0:   # baris terakhir mulai -> kode latar muncul sekali
-            self.end_t0 = self.t
-        if FX["streaks"] and self.streak_img and random.random() < 0.6:
+        fx = self.th["fx"]
+        self.punch = 0.48
+        self.shake = 0.36
+        if fx.get("glitch") and FX.get("glitch"):
+            self.glitch = 0.11
+        self.ring_req = True
+        if FX.get("streaks") and getattr(self, "streak_img", None) and random.random() < 0.45:
             self.streaks.append({"t0": self.t, "life": random.uniform(1.6, 2.6),
-                                 "x": random.uniform(0.15, 0.85) * W,
-                                 "vx": random.uniform(-40, 40), "peak": random.uniform(70, 130)})
-        if self.flower_img and random.random() < 0.35:
-            self.flowers.append({"t0": self.t, "life": 3.4,
-                                 "x": random.uniform(0.2, 0.8) * W,
-                                 "y": random.uniform(0.08, 0.3) * H})
+                                 "x": random.uniform(0.15, 0.85) * self.W,
+                                 "vx": random.uniform(-25, 25), "peak": random.uniform(50, 100)})
 
-    # ---------- permukaan baris ----------
-    def line_surface(self, i, chars, cursor_on):
-        n = int(chars)
-        cur = i == self.idx
-        key = (i, n, cursor_on, cur)
-        hit = self.cache.get(key)
-        if hit:
-            return hit
-        parts, remaining = [], n
-        for text, color in self.tokens[i]:
-            if remaining <= 0:
+    def view(self):
+        # Kunci titik fokus (self.cx, self.cy) tepat di tengah canvas (CW/2, CH/2)
+        # yang juga menjadi titik pusat (pivot) proyeksi 3D ke (W/2, H/2) pada layar.
+        z = max(0.85, self.z * (1 + 0.012 * self.punch))
+        self.zeff = z
+        self.k = self.k0 * z
+        self.ox = self.cx - self.CW / (2.0 * self.k)
+        self.oy = self.cy - self.CH / (2.0 * self.k)
+
+    def P_(self, x, y):
+        return (int(round((x - self.ox) * self.k)), int(round((y - self.oy) * self.k)))
+
+    def R(self, x, y, w, h, col, a=255):
+        k = self.k
+        x0 = int(math.floor((x - self.ox) * k))
+        y0 = int(math.floor((y - self.oy) * k))
+        x1 = int(math.ceil((x + w - self.ox) * k))
+        y1 = int(math.ceil((y + h - self.oy) * k))
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, self.TW), min(y1, self.TH)
+        if x1 <= x0 or y1 <= y0:
+            return
+        if a >= 255:
+            self.target.fill(col, (x0, y0, x1 - x0, y1 - y0))
+        else:
+            s = pygame.Surface((x1 - x0, y1 - y0))
+            s.fill(col)
+            s.set_alpha(a)
+            self.target.blit(s, (x0, y0))
+
+    def T(self, s, x, y, kind, size, col, align="l", alpha=255):
+        if not s:
+            return 0
+        w = self.measure(s, kind, size)
+        k = self.k
+        X, Y = (x - self.ox) * k, (y - self.oy) * k
+        wp, hp = w * k, size * 1.4 * k
+        x_left = X - wp if align == "r" else X - wp / 2 if align == "c" else X
+        if x_left > self.TW or x_left + wp < -4 or Y + hp < 0 or Y - hp > self.TH:
+            return w
+        px = max(4, int(round(size * k)))
+        key = (s, col, kind, px, alpha)
+        surf = self.tcache.get(key)
+        if surf is None:
+            surf = self.get_font(kind, px).render(s, True, col)
+            if alpha < 255:
+                surf.set_alpha(alpha)
+            if len(self.tcache) > 2500:
+                self.tcache.clear()
+            self.tcache[key] = surf
+        sw = surf.get_width()
+        X = X - sw if align == "r" else X - sw / 2 if align == "c" else X
+        self.target.blit(surf, (int(X), int(Y - surf.get_height() / 2)))
+        return w
+
+    def line(self, x1, y1, x2, y2, col, w=1.5):
+        pygame.draw.line(self.target, col, self.P_(x1, y1), self.P_(x2, y2), max(1, int(round(w * self.k))))
+
+    def circ(self, x, y, r, col, w=0):
+        pygame.draw.circle(self.target, col, self.P_(x, y), max(1, int(round(r * self.k))),
+                           0 if w == 0 else max(1, int(round(w * self.k))))
+
+    def poly(self, pts, col, w=0):
+        pygame.draw.polygon(self.target, col, [self.P_(*p) for p in pts],
+                            0 if w == 0 else max(1, int(round(w * self.k))))
+
+    def rect_o(self, x, y, w, h, col, lw=1.5):
+        px, py = self.P_(x, y)
+        pygame.draw.rect(self.target, col, pygame.Rect(px, py, max(2, int(w * self.k)), max(2, int(h * self.k))),
+                         max(1, int(round(lw * self.k))))
+
+    def chev(self, x, y, s, col, d="r", w=1.6):
+        pts = {"r": [(x - s * .4, y - s), (x + s * .6, y), (x - s * .4, y + s)],
+               "l": [(x + s * .4, y - s), (x - s * .6, y), (x + s * .4, y + s)],
+               "d": [(x - s, y - s * .4), (x, y + s * .6), (x + s, y - s * .4)]}[d]
+        pygame.draw.lines(self.target, col, False, [self.P_(*p) for p in pts], max(1, int(round(w * self.k))))
+
+    def file_icon(self, x, yc, kind):
+        self.R(x - 7, yc - 8, 14, 16, FILE_COL.get(kind, (150, 150, 150)))
+        self.T(FILE_LBL.get(kind, ""), x, yc + 0.5, "uib", 8, (24, 24, 24), "c")
+
+    def folder_icon(self, x, yc, opened):
+        c = (230, 190, 100) if opened else (200, 160, 80)
+        self.R(x - 8, yc - 7, 7, 3, c)
+        self.R(x - 8, yc - 4.5, 16, 11, c)
+
+    def icon(self, name, cx, cy, col):
+        if name == "explorer":
+            self.rect_o(cx - 9, cy - 11, 12, 16, col, 1.8)
+            self.rect_o(cx - 3, cy - 5, 12, 16, col, 1.8)
+        elif name == "search":
+            self.circ(cx - 2, cy - 2, 7, col, 2)
+            self.line(cx + 3, cy + 3, cx + 10, cy + 10, col, 2.4)
+        elif name == "scm":
+            for px_, py_ in ((cx - 6, cy - 9), (cx - 6, cy + 9), (cx + 7, cy - 3)):
+                self.circ(px_, py_, 3.2, col, 1.8)
+            self.line(cx - 6, cy - 6, cx - 6, cy + 6, col, 1.8)
+            self.line(cx + 7, cy, cx - 6, cy + 4, col, 1.8)
+        elif name == "run":
+            self.poly([(cx - 6, cy - 10), (cx - 6, cy + 10), (cx + 10, cy)], col, 2)
+        elif name == "ext":
+            self.rect_o(cx - 10, cy - 2, 9, 9, col, 1.8)
+            self.rect_o(cx - 10, cy + 8, 9, 9, col, 1.8)
+            self.rect_o(cx, cy + 8, 9, 9, col, 1.8)
+            self.rect_o(cx + 1, cy - 10, 9, 9, col, 1.8)
+        elif name == "account":
+            self.circ(cx, cy - 5, 5, col, 1.8)
+            pygame.draw.arc(self.target, col, pygame.Rect(*self.P_(cx - 10, cy + 2), int(20 * self.k), int(20 * self.k)),
+                            0.0, math.pi, max(1, int(round(1.8 * self.k))))
+        elif name == "gear":
+            self.circ(cx, cy, 8, col, 2)
+            self.circ(cx, cy, 2.5, col, 0)
+            for a in range(8):
+                r = a * math.pi / 4
+                self.line(cx + 8 * math.cos(r), cy + 8 * math.sin(r), cx + 12 * math.cos(r), cy + 12 * math.sin(r), col, 2.2)
+
+    def draw_title(self):
+        u, L, DW = self.ui, self.L, self.DW
+        h = L.title_h
+        self.R(0, 0, DW, h, u["title"])
+        self.poly([(13, 12), (24, 6), (30, 9), (30, 23), (24, 26), (13, 20)], (36, 150, 243))
+        self.poly([(13, 14), (20, 16), (13, 18)], u["title"])
+        if DW >= 900:
+            x = 46
+            for m in ("File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"):
+                x += self.T(m, x, h / 2, "ui", 14, u["title_fg"]) + 22
+        title = f"{self.th['file']} - typography-lyrics - Visual Studio Code"
+        if DW >= 1150:
+            bx = DW / 2 - 290
+            lighter = tuple(min(255, c + 14) for c in u["title"])
+            self.R(bx, 4, 580, h - 8, lighter)
+            self.circ(bx + 22, h / 2 - 1, 5, u["title_fg"], 1.4)
+            self.line(bx + 25, h / 2 + 2, bx + 30, h / 2 + 7, u["title_fg"], 1.6)
+            self.T("typography-lyrics", DW / 2, h / 2, "ui", 14, u["title_fg"], "c")
+        elif DW >= 640:
+            self.T(title, DW / 2, h / 2, "ui", 14, u["title_fg"], "c")
+        x0 = DW - 138
+        c = u["title_fg"]
+        self.line(x0 + 17, h / 2, x0 + 29, h / 2, c, 1.3)
+        self.rect_o(x0 + 63, h / 2 - 6, 11, 11, c, 1.3)
+        self.line(x0 + 109, h / 2 - 6, x0 + 121, h / 2 + 6, c, 1.3)
+        self.line(x0 + 109, h / 2 + 6, x0 + 121, h / 2 - 6, c, 1.3)
+
+    def draw_activity(self):
+        u, L = self.ui, self.L
+        self.R(0, L.title_h, L.act_w, DH - L.title_h - L.status_h, u["act"])
+        cx = L.act_w / 2
+        for n, name in enumerate(("explorer", "search", "scm", "run", "ext")):
+            yy = L.title_h + 32 + n * 54
+            on = n == 0
+            col = u["act_on"] if on else u["act_fg"]
+            if on:
+                self.R(0, yy - 26, 2.5, 52, u["act_on"])
+            self.icon(name, cx, yy, col)
+            if name == "scm":
+                self.circ(cx + 12, yy + 11, 9, u["accent"])
+                self.T(str(min(99, self.idx + 1)), cx + 12, yy + 11, "uib", 11, (255, 255, 255), "c")
+        by = DH - L.status_h
+        self.icon("account", cx, by - 100, u["act_fg"])
+        self.icon("gear", cx, by - 44, u["act_fg"])
+
+    def draw_sidebar(self):
+        u, L, th = self.ui, self.L, self.th
+        if not L.side_w:
+            return
+        x0, y0 = L.side_x, L.title_h
+        h = DH - L.title_h - L.status_h
+        fg = u["side_fg"]
+        self.R(x0, y0, L.side_w, h, u["side"])
+        self.R(x0 + L.side_w - 1, y0, 1, h, u["border"])
+        self.T("EXPLORER", x0 + 22, y0 + 22, "ui", 12.5, fg)
+        for d in range(3):
+            self.circ(x0 + L.side_w - 28 + d * 7, y0 + 22, 1.4, fg)
+        ry = y0 + 44
+        self.chev(x0 + 14, ry + 13, 4.5, fg, "d")
+        self.T("TYPGRAPHY-LYRICS", x0 + 28, ry + 13, "uib", 12.5, fg)
+        ry += 28
+        for indent, name, kind in th["tree"]:
+            is_dir = kind in ("dir", "dir_open")
+            sel = name == th["file"] and not is_dir
+            if sel:
+                self.R(x0, ry, L.side_w - 1, 27, u["side_hi"])
+            ix = x0 + 14 + indent * 16
+            yc = ry + 13.5
+            if is_dir:
+                self.chev(ix + 4, yc, 4, fg, "d" if kind == "dir_open" else "r", 1.4)
+                self.folder_icon(ix + 22, yc, kind == "dir_open")
+                self.T(name, ix + 38, yc, "ui", 14.5, fg)
+            else:
+                self.file_icon(ix + 22, yc, kind)
+                self.T(name, ix + 38, yc, "ui", 14.5, u["tab_fg_on"] if sel else fg)
+            ry += 27
+        by = y0 + h - 3 * 27
+        for n, s in enumerate(("OUTLINE", "TIMELINE", "NPM SCRIPTS")):
+            yy = by + n * 27
+            self.R(x0, yy, L.side_w - 1, 1, u["border"])
+            self.chev(x0 + 14, yy + 14, 4.5, fg, "r")
+            self.T(s, x0 + 28, yy + 14, "uib", 12.5, fg)
+
+    def draw_tabs(self):
+        u, L, th = self.ui, self.L, self.th
+        y, h = L.tab_y, L.tab_h
+        self.R(L.ed_x, y, L.ed_w, h, u["tab_bar"])
+        x = L.ed_x
+        for name in th["tabs"]:
+            if x > self.DW:
                 break
-            piece = text[:remaining]
-            remaining -= len(piece)
-            parts.append((piece, color))
-        rendered = [self.font.render(p, True, c) for p, c in parts if p]
-        text_w = sum(r.get_width() for r in rendered)
-        pad, fh = self.PAD, self.fh
-        cw = max(4, int(self.char_w * 0.55))
-        x_end = pad + self.NUM_W + text_w
-        surf = pygame.Surface((x_end + cw * 2 + pad * 2 + 6, fh + pad * 2), pygame.SRCALPHA)
-        g = self.small.render(str(i + 1), True, GUT_HI if cur else GUT)
-        surf.blit(g, (pad + self.NUMTXT_W - g.get_width(), pad + (fh - g.get_height()) // 2))
-        x = pad + self.NUM_W
-        for r in rendered:
-            surf.blit(r, (x, pad))
-            x += r.get_width()
-        if cursor_on:
-            shape, col = self.th["cursor"]
-            cx0 = x + 3
+            on = name == th["file"]
+            tw = self.measure(name, "ui", 14) + 64
+            self.R(x, y, tw, h, u["tab_on"] if on else u["tab_off"])
+            if on:
+                self.R(x, y, tw, 2.4, u["tab_top"])
+            self.R(x + tw - 1, y, 1, h, u["border"])
+            self.file_icon(x + 17, y + h / 2, kind_of(name))
+            self.T(name, x + 36, y + h / 2 + 1, "ui", 14, u["tab_fg_on"] if on else u["tab_fg_off"])
+            cxx, cyy = x + tw - 20, y + h / 2
+            if on and self.typing:
+                self.circ(cxx, cyy, 4.5, u["tab_fg_on"])
+            elif on:
+                c = u["tab_fg_on"]
+                self.line(cxx - 4, cyy - 4, cxx + 4, cyy + 4, c, 1.5)
+                self.line(cxx - 4, cyy + 4, cxx + 4, cyy - 4, c, 1.5)
+            x += tw
+        self.R(L.ed_x, y + h - 1, L.ed_w, 1, u["border"])
+
+    def draw_crumbs(self):
+        u, L, th = self.ui, self.L, self.th
+        y = L.crumb_y
+        self.R(L.ed_x, y, L.ed_w, L.crumb_h, u["ed"])
+        x, yc, c = L.ed_x + 18, y + L.crumb_h / 2, u["crumb_fg"]
+        parts = ("typography-lyrics", "src", th["file"])
+        for n, name in enumerate(parts):
+            if n == len(parts) - 1:
+                self.file_icon(x + 7, yc, kind_of(name))
+                x += 22
+            x += self.T(name, x, yc, "ui", 13, c)
+            if n < len(parts) - 1:
+                x += 10
+                self.chev(x, yc, 4, c, "r", 1.2)
+                x += 12
+
+    def diag_counts(self):
+        lim = self.idx + (1 if self.typed >= len(self.code[self.idx]) else 0)
+        e = sum(1 for d in self.diag[:lim] if d and d[0] == "err")
+        w = sum(1 for d in self.diag[:lim] if d and d[0] == "warn")
+        return e, w
+
+    def draw_panel(self):
+        u, L, th = self.ui, self.L, self.th
+        y0 = L.panel_y
+        self.R(L.ed_x, y0, L.ed_w, L.panel_h, u["panel"])
+        self.R(L.ed_x, y0, L.ed_w, 1, u["border"])
+        errs, warns = self.diag_counts()
+        x = L.ed_x + 22
+        for name in ("PROBLEMS", "OUTPUT", "DEBUG CONSOLE", "TERMINAL", "PORTS"):
+            if x > self.DW - 80:
+                break
+            on = name == "TERMINAL"
+            w = self.T(name, x, y0 + 19, "ui", 12.5, u["tab_fg_on"] if on else u["tab_fg_off"])
+            if on:
+                self.R(x, y0 + 35, w, 1.8, u["accent"])
+            adv = 28
+            if name == "PROBLEMS" and errs + warns:
+                self.circ(x + w + 14, y0 + 19, 8, u["accent"])
+                self.T(str(errs + warns), x + w + 14, y0 + 19, "uib", 10.5, (255, 255, 255), "c")
+                adv = 44
+            x += w + adv
+        tsize = int(self.mono_d * 0.8)
+        rh = 25
+        green, blue = (87, 166, 74), (97, 175, 239)
+        dim, bright = u["side_fg"], u["tab_fg_on"]
+        cmd, out = th["term"]
+        prompt = [("root@officialmarz", green), (":", dim), ("~/typography-lyrics", blue), ("$ ", dim)]
+        n = len(self.code)
+        frac = clamp((self.idx + self.typed / max(1, len(self.code[self.idx]))) / max(1, n), 0, 1)
+        f = int(frac * 24)
+        rows = [prompt + [(cmd, bright)]] + [[(s, dim)] for s in out]
+        if self.finished:
+            rows.append([("OK ", green), (f"typography-lyrics selesai ({n} baris, exit code 0)", bright)])
+        else:
+            rows.append([("[" + "#" * f + "-" * (24 - f) + "] ", blue),
+                         (f"{int(frac * 100):3d}%  baris {self.idx + 1}/{n}", dim)])
+        rows.append(prompt)
+        fit = max(1, int((L.panel_h - 52) / rh))
+        rows = rows[-fit:]
+        for r, segs in enumerate(rows):
+            xx, yy = L.ed_x + 22, y0 + 56 + r * rh
+            for s, col in segs:
+                xx += self.T(s, xx, yy, "monor", tsize, col)
+            if r == len(rows) - 1 and (int(self.t * 1.8) % 2 == 0):
+                self.R(xx + 2, yy - tsize * 0.55, tsize * 0.55, tsize * 1.1, bright)
+
+    def draw_status(self):
+        u, L, th = self.ui, self.L, self.th
+        y, h, DW = L.status_y, L.status_h, self.DW
+        yc, fg = y + h / 2, u["status_fg"]
+        self.R(0, y, DW, h, u["status"])
+        self.R(0, y, 48, h, u["remote"])
+        rf = u["remote_fg"]
+        self.chev(16, yc, 4.5, rf, "l", 1.6)
+        self.chev(30, yc, 4.5, rf, "r", 1.6)
+        x = 62
+        for dx_, dy_ in ((3, -5), (3, 5), (12, -2)):
+            self.circ(x + dx_, yc + dy_, 2.4, fg, 1.2)
+        self.line(x + 3, yc - 3, x + 3, yc + 3, fg, 1.2)
+        self.line(x + 12, yc, x + 3, yc + 3, fg, 1.2)
+        x += 24
+        x += self.T(th["branch"] + "*", x, yc, "ui", 13, fg) + 20
+        errs, warns = self.diag_counts()
+        self.circ(x + 5, yc, 5.5, fg, 1.3)
+        self.line(x + 3, yc - 2, x + 7, yc + 2, fg, 1.2)
+        self.line(x + 3, yc + 2, x + 7, yc - 2, fg, 1.2)
+        x += 16 + self.T(str(errs), x + 16, yc, "ui", 13, fg) + 14
+        self.poly([(x + 5, yc - 6), (x + 11, yc + 5), (x - 1, yc + 5)], fg, 1.3)
+        x += 18 + self.T(str(warns), x + 18, yc, "ui", 13, fg) + 14
+        left_end = x
+        xr = DW - 16
+        self.icon_bell(xr - 4, yc, fg)
+        xr -= 34
+        items = [f"Ln {self.idx + 1}, Col {int(self.typed) + 1}", "Spaces: 2", "UTF-8", "LF", th["short"], "Prettier"]
+        for s in reversed(items):
+            w = self.measure(s, "ui", 13)
+            if xr - w - (20 if s == "Prettier" else 0) < left_end + 10:
+                break
+            if s == "Prettier":
+                self.T(s, xr, yc, "ui", 13, fg, "r")
+                px_ = xr - w - 12
+                pygame.draw.lines(self.target, fg, False,
+                                  [self.P_(px_ - 5, yc), self.P_(px_ - 2, yc + 4), self.P_(px_ + 5, yc - 4)],
+                                  max(1, int(round(1.4 * self.k))))
+                xr -= w + 36
+            else:
+                self.T(s, xr, yc, "ui", 13, fg, "r")
+                xr -= w + 22
+
+    def icon_bell(self, x, yc, col):
+        self.poly([(x - 5, yc + 4), (x - 3, yc + 4), (x - 3, yc - 3), (x + 3, yc - 3), (x + 3, yc + 4), (x + 5, yc + 4),
+                   (x + 3, yc - 6), (x - 3, yc - 6)], col, 1.3)
+        self.line(x - 6, yc + 5, x + 6, yc + 5, col, 1.4)
+
+    def line_surf(self, i, n, px):
+        key = (i, n, px)
+        hit = self.lcache.get(key)
+        if hit is not None:
+            return hit
+        font = self.get_font("mono", px)
+        parts, rem = [], n
+        for text, color in self.tokens[i]:
+            if rem <= 0:
+                break
+            piece = text[:rem]
+            rem -= len(piece)
+            if piece:
+                parts.append(font.render(piece, True, color))
+        w = sum(p.get_width() for p in parts)
+        surf = pygame.Surface((max(1, w), font.get_height()), pygame.SRCALPHA)
+        x = 0
+        for p in parts:
+            surf.blit(p, (x, 0))
+            x += p.get_width()
+        if len(self.lcache) > 1400:
+            self.lcache.clear()
+        self.lcache[key] = surf
+        return surf
+
+    def glow_of(self, surf, key):
+        g = self.lcache.get(("G",) + key)
+        if g is None:
+            w, h = surf.get_size()
+            small = pygame.transform.smoothscale(surf, (max(1, w // 5), max(1, h // 5)))
+            g = pygame.transform.smoothscale(small, (w, h))
+            self.lcache[("G",) + key] = g
+        return g
+
+    def draw_editor(self):
+        u, L, th = self.ui, self.L, self.th
+        k, LH = self.k, self.LH
+        self.R(L.ed_x, L.ed_y, L.ed_w, L.ed_h, u["ed"])
+        clip = pygame.Rect(int((L.ed_x - self.ox) * k), int((L.ed_y - self.oy) * k),
+                           int((L.ed_w - L.mm_w - 10) * k) + 1, int(L.ed_h * k) + 1).clip(self.target.get_rect())
+        self.target.set_clip(clip)
+        first = self.scr
+        raw_px = self.mono_d * k
+        if k > 3.5:
+            px = max(4, int(round(raw_px / 2) * 2))
+        else:
+            px = max(4, int(round(raw_px)))
+        caret = None
+        top_i = max(0, int(first) - 1)
+        bot_i = min(self.idx, len(self.code) - 1)
+        sxp = (L.text_x - self.ox) * k
+        for i in range(top_i, bot_i + 1):
+            y = L.ed_y + 6 + (i - first) * LH
+            yc = y + LH / 2
+            if y + LH < L.ed_y or y > L.ed_y + L.ed_h:
+                continue
+            cur = i == self.idx
+            code = self.code[i]
+            n = int(self.typed) if cur else len(code)
+            if n <= 0:
+                if cur:
+                    self.R(L.ed_x, y, L.ed_w, LH, u["line_hl"])
+                    self.T(str(i + 1), L.ed_x + 16 + self.gw, yc, "monor", self.nsize, u["gut_on"], "r")
+                    caret = (sxp, (yc - self.oy) * k - px * 0.5, px * 1.2)
+                continue
+            if cur:
+                self.R(L.ed_x, y, L.ed_w, LH, u["line_hl"])
+            self.T(str(i + 1), L.ed_x + 16 + self.gw, yc, "monor", self.nsize, u["gut_on"] if cur else u["gut"], "r")
+            self.R(L.ed_x + 5, y + 3, 3, LH - 6, GIT_MOD if i % 6 == 5 else GIT_ADD)
+            surf = self.line_surf(i, n, px)
+            syp = (yc - self.oy) * k - surf.get_height() / 2
+            done = n >= len(code)
+            d = self.diag[i] if done else None
+            wd = surf.get_width() / k
+            if d:
+                col = (244, 71, 71) if d[0] == "err" else (205, 158, 23)
+                self.R(L.ed_x, y, L.ed_w, LH, col, 30)
+                self.T(d[1], L.text_x + wd + 36, yc, "monor", int(self.mono_d * 0.85), col)
+                step = max(3, int(4 * k))
+                yy = int(syp + surf.get_height() * 0.92)
+                pts, xx, up = [], int(sxp), 0
+                while xx < sxp + surf.get_width() and len(pts) < 400:
+                    pts.append((xx, yy - (int(1.6 * k) if up else 0)))
+                    xx += step
+                    up ^= 1
+                if len(pts) > 1:
+                    pygame.draw.lines(self.target, col, False, pts, 1)
+            # Glow Effects — soft glow on active lyric line
+            if cur and FX.get("bloom") and th["fx"].get("bloom", 0) > 0 and n > 0:
+                g = self.glow_of(surf, (i, n, px))
+                g.set_alpha(int(180 * th["fx"]["bloom"]))
+                self.target.blit(g, (int(sxp), int(syp)))
+            if not cur:
+                dist = abs(i - self.idx)
+                alpha = max(130, 220 - dist * 18)
+                surf.set_alpha(alpha)
+            else:
+                surf.set_alpha(255)
+            self.target.blit(surf, (int(sxp), int(syp)))
+            # Reflection — mirrored text reflection under the active line
+            if cur and n > 0 and FX.get("reflection", True):
+                try:
+                    refl = pygame.transform.flip(surf, False, True)
+                    rh = refl.get_height()
+                    bands = max(3, min(8, rh // 3))
+                    band_h = max(1, rh // bands)
+                    for b in range(bands):
+                        sy0 = b * band_h
+                        if sy0 >= rh:
+                            break
+                        sh = min(band_h, rh - sy0)
+                        strip = refl.subsurface((0, sy0, refl.get_width(), sh)).copy()
+                        a = int(95 * (1.0 - (b + 0.5) / bands) ** 1.4)
+                        if a < 8:
+                            continue
+                        strip.set_alpha(a)
+                        self.target.blit(strip, (int(sxp), int(syp + surf.get_height() + 2 + sy0)))
+                except Exception:
+                    pass
+            if cur:
+                caret = (sxp + surf.get_width(), syp, surf.get_height())
+                if done and not self.typing and self.idle > 0.6 and not d and n > 0:
+                    self.T(f"You, now  |  lirik: baris {i + 1}", L.text_x + wd + 36, yc, "monor",
+                           int(self.mono_d * 0.85), u["gut"])
+        if caret:
+            self.draw_caret(*caret)
+        self.target.set_clip(None)
+        if L.mm_w:
+            self.draw_minimap()
+        total = max(L.vis, self.idx + 6)
+        self.R(self.DW - 10, L.ed_y + L.ed_h * first / total, 9, L.ed_h * L.vis / total, (121, 121, 121), 60)
+
+    def draw_caret(self, x, y, h):
+        shape, col = self.th["cursor"]
+        on = self.typing or int(self.t * 1.8) % 2 == 0
+        cwp = max(3, int(self.cw * 0.62 * self.k))
+        x0 = int(x) + 1
+        if on:
             if shape == "block":
-                pygame.draw.rect(surf, col, (cx0, pad + int(fh * 0.04), cw, int(fh * 0.92)))
+                pygame.draw.rect(self.target, col, (x0, int(y + h * .06), cwp, int(h * .88)))
             elif shape == "under":
-                pygame.draw.rect(surf, col, (cx0, pad + int(fh * 0.88), int(cw * 1.4), max(3, fh // 10)))
+                pygame.draw.rect(self.target, col, (x0, int(y + h * .86), int(cwp * 1.4), max(3, int(h * .1))))
             elif shape == "bar":
-                pygame.draw.rect(surf, col, (cx0, pad + int(fh * 0.05), max(3, cw // 4), int(fh * 0.9)))
+                pygame.draw.rect(self.target, col, (x0, int(y + h * .06), max(2, cwp // 3), int(h * .88)))
             else:
-                pygame.draw.rect(surf, col, (cx0, pad + int(fh * 0.04), cw, int(fh * 0.92)), 2)
-        if len(self.cache) > 400:
-            self.cache.clear()
-        self.cache[key] = (surf, x_end)
-        return surf, x_end
+                pygame.draw.rect(self.target, col, (x0, int(y + h * .06), cwp, int(h * .88)), max(2, int(self.k * 1.6)))
 
-    # ---------- gambar ----------
-    def to_screen(self, wx, wy, depth_scale):
-        W, H = self.screen.get_size()
-        z = self.zoom * (1 + 0.05 * self.punch)
-        fy = H * 0.46
-        ax = W / 2 - self.cam_x * z + self.sway[0]          # posisi tepi kiri teks
-        sx = W / 2 + (wx - self.cam_x) * z + self.sway[0]
-        sy = fy + (wy - self.cam_y) * z + self.sway[1]
-        sx = ax + (sx - ax) * depth_scale
-        sy = fy + (sy - fy) * depth_scale
-        th = math.radians(self.roll)
-        dx, dy = sx - W / 2, sy - H / 2
-        return (W / 2 + dx * math.cos(th) + dy * math.sin(th),
-                H / 2 - dx * math.sin(th) + dy * math.cos(th))
+        self.new_chars = 0
+        self.ring_req = False
 
-    def put(self, surf, key, cx, cy, scale, angle, alpha, blur=1.0):
-        W, H = self.screen.get_size()
-        if alpha <= 2:
+    def _natural_suggestions(self, prefix, code, n):
+        pl = prefix.lower()
+        th = self.th
+        short = th.get("short", "")
+        typed = re.findall(r"[A-Za-z_$][\w$]*", code[:n])
+        idents = []
+        for t in typed:
+            if t.lower().startswith(pl) and t != prefix and t not in idents:
+                idents.append(t)
+        for w, _ in entry_words(self.entries[self.idx]):
+            if w.startswith(pl) and w != pl and w not in [x.lower() for x in idents]:
+                idents.append(w)
+        kws = [kw for kw in th["kws"] if kw.startswith(pl) and kw != pl]
+        tails = {
+            "JavaScript": [f"{prefix}", f"{prefix}()", f"{prefix}.map", f"{prefix}.then", f"{prefix}Async"],
+            "Rust": [f"{prefix}", f"{prefix}()", f"{prefix}.unwrap()", f"{prefix}.clone()", f"&{prefix}"],
+            "Haskell": [f"{prefix}", f"{prefix} xs", f"{prefix} <$>", f"{prefix} >>=", f"λ{prefix}"],
+            "SQL": [f"{prefix.upper()}", f"{prefix.upper()}()", f"{prefix.upper()} AS", f"{prefix.upper()}_ID"],
+            "Common Lisp": [f"{prefix}", f"({prefix}", f"{prefix}-p", f"{prefix}!", f"*{prefix}*"],
+            "Elixir": [f"{prefix}", f"{prefix}()", f"{prefix}!", f":{prefix}", f"{prefix}_"],
+            "Assembly": [f"{prefix}", f"{prefix}:", f"[{prefix}]", f"{prefix}, rax"],
+        }.get(short, [f"{prefix}", f"{prefix}()", f"{prefix}_"])
+        cands = []
+        for src in (idents, kws, tails):
+            for c in src:
+                if c not in cands and (c.lower().startswith(pl) or c.startswith(prefix)):
+                    cands.append(c)
+        if len(cands) < 3:
+            for t in tails:
+                if t not in cands:
+                    cands.append(t)
+        return cands[:5]
+
+    def draw_suggest(self):
+        if self.paused or not self.typing or self.slow_t < 0.15:
             return
-        w, h = surf.get_size()
-        scale = clamp(scale, 0.05, 5.0)
-        half = math.hypot(w, h) * scale / 2
-        if cx + half < 0 or cx - half > W or cy + half < 0 or cy - half > H:
-            return
-        if blur > 1.15:
-            b = round(blur * 2) / 2
-            bk = ("b", key, b)
-            s = self.cache.get(bk)
-            if s is None:
-                small = pygame.transform.smoothscale(surf, (max(1, int(w / b)), max(1, int(h / b))))
-                s = pygame.transform.smoothscale(small, (w, h))
-                self.cache[bk] = s
-            surf = s
-        img = pygame.transform.rotozoom(surf, angle, scale)
-        img.set_alpha(int(clamp(alpha, 0, 255)))
-        self.screen.blit(img, img.get_rect(center=(int(cx), int(cy))))
-
-    def draw(self):
-        scr, th = self.screen, self.th
-        W, H = scr.get_size()
-        t = self.t
-        z_eff = self.zoom * (1 + 0.05 * self.punch)
-        scr.blit(self.bg, (0, 0))
-
-        ga, gb = self.glow_a, self.glow_b
-        scr.blit(ga, (int(W * 0.3 + math.sin(t * 0.25) * W * 0.15) - ga.get_width() // 2,
-                      int(H * 0.30) - ga.get_height() // 2), special_flags=pygame.BLEND_RGB_ADD)
-        scr.blit(gb, (int(W * 0.78 + math.cos(t * 0.2) * W * 0.1) - gb.get_width() // 2,
-                      int(H * 0.72) - gb.get_height() // 2), special_flags=pygame.BLEND_RGB_ADD)
-
-        if self.dense is not None and self.end_t0 is not None:
-            age = self.t - self.end_t0
-            da = math.sin(math.pi * age / END_FX) * 170 if 0 <= age <= END_FX else 0
-            if da > 5:
-                self.dense.set_alpha(int(da))
-                dw, dh = self.dense.get_size()
-                scr.blit(self.dense, (-(dw - W) // 2 + int(math.sin(t * 0.3) * 25),
-                                      -(dh - H) // 2 + int(math.cos(t * 0.22) * 25 - self.scroll * 10 % 40)))
-
-        for s in self.streaks[:]:
-            age = t - s["t0"]
-            if age > s["life"]:
-                self.streaks.remove(s)
-                continue
-            img = self.streak_img
-            img.set_alpha(int(math.sin(math.pi * age / s["life"]) * s["peak"]))
-            scr.blit(img, (int(s["x"] + s["vx"] * age) - img.get_width() // 2, -int(H * 0.25)))
-
-        if FX["bokeh"]:
-            for p in self.particles:
-                p["y"] += p["vy"] / FPS
-                if p["y"] < -60:
-                    p["y"] = H + 60
-                x = (p["x"] - self.cam_x * 0.06 * z_eff) % (W + 120) - 60
-                size = int(80 * p["s"])
-                img = pygame.transform.smoothscale(self.tex[p["tex"]], (size, size))
-                img.set_alpha(int(p["a"] * (0.6 + 0.4 * math.sin(t * 0.8 + p["ph"]))))
-                scr.blit(img, (int(x) - size // 2, int(p["y"]) - size // 2))
-
-        for f in self.flowers[:]:
-            age = t - f["t0"]
-            if age > f["life"]:
-                self.flowers.remove(f)
-                continue
-            img = pygame.transform.rotozoom(self.flower_img, age * 22, 0.9 + 0.3 * age / f["life"])
-            img.set_alpha(int(math.sin(math.pi * age / f["life"]) * 150))
-            scr.blit(img, img.get_rect(center=(int(f["x"]), int(f["y"]))))
-
-        idx = self.idx
-        cursor_on = self.is_typing() or int(t * 2) % 2 == 0
-        for i in range(max(0, idx - 5), idx + 1):
-            d = max(0.0, self.scroll - i)
-            is_cur = i == idx
-            if is_cur:
-                surf, _ = self.line_surface(i, self.typed, cursor_on)
-                key = (i, int(self.typed), cursor_on, True)
+        code = self.code[self.idx]
+        n = int(self.typed)
+        prefix = ""
+        for ch in reversed(code[:n]):
+            if ch.isalnum() or ch in "_$":
+                prefix = ch + prefix
             else:
-                surf, _ = self.line_surface(i, len(self.code[i]), False)
-                key = (i, len(self.code[i]), False, False)
-            alpha = 255 if d <= 0.05 else 255 - 78 * d
-            ds = max(0.5, 1 - 0.09 * d)
-            blur = 1.0 + 1.0 * d
-            wx = surf.get_width() / 2
-            wy = i * self.LH + self.line_h / 2
-            cx, cy = self.to_screen(wx, wy, ds)
-            scale = z_eff * ds
-            angle = self.roll
-            if is_cur and FX["glow"]:
-                self.put(surf, key + ("glow",), cx, cy, scale, angle, 120, blur=3.0)
-            self.put(surf, key, cx, cy, scale, angle, alpha, blur)
-            if is_cur and FX["reflection"]:
-                flipped = pygame.transform.flip(surf, False, True)
-                rcx, rcy = self.to_screen(wx, wy + self.line_h * 0.95, ds)
-                self.put(flipped, key + ("ref",), rcx, rcy, scale, angle, 42, blur=2.5)
+                break
+        if not prefix:
+            return
+        cands = self._natural_suggestions(prefix, code, n)[:6]
+        if not cands:
+            return
+        u, L = self.ui, self.L
+        kws = self.th["kws"]
 
+        def kind(c):
+            if c.lower() in kws:
+                return "keyword"
+            return "function" if c.endswith("()") else "variable"
+
+        rows = [(c, kind(c)) for c in cands]
+        detail = {"keyword": "keyword", "function": "function", "variable": "any"}
+        icol = {"keyword": (150, 150, 160), "function": (178, 125, 224), "variable": (117, 190, 255)}
+        fs = int(self.mono_d * 0.85)
+        rh = int(self.LH * 0.9)
+        lw = max(self.measure(c, "monor", fs) for c in cands)
+        dw = max(self.measure(detail[k], "ui", fs * 0.8) for _, k in rows)
+        w = max(300, 34 + lw + 40 + dw + 12)
+        h = rh * len(rows) + 4
+        word_x = L.text_x + self.dfont.size(code[:n - len(prefix)])[0]
+        x = word_x - 30
+        line_top = L.ed_y + 6 + (self.idx - self.scr) * self.LH
+        y = line_top + self.LH
+        if y + h > L.ed_y + L.ed_h:
+            y = line_top - h
+        border = tuple(min(255, c + 40) for c in u["side"])
+        self.R(x + 3, y + 3, w, h, (0, 0, 0), 70)
+        self.R(x - 1, y - 1, w + 2, h + 2, border)
+        self.R(x, y, w, h, u["side"])
+        pl_len = len(prefix)
+        for r, (c, k) in enumerate(rows):
+            ry = y + 2 + r * rh
+            yc = ry + rh / 2
+            if r == 0:
+                self.R(x + 1, ry, w - 2, rh, u["side_hi"])
+            self.R(x + 8, yc - 7, 14, 14, icol[k], 60)
+            self.rect_o(x + 8, yc - 7, 14, 14, icol[k], 1.4)
+            base = u["tab_fg_on"] if r == 0 else u["side_fg"]
+            tx = x + 34
+            if c.lower().startswith(prefix.lower()):
+                tx += self.T(c[:pl_len], tx, yc, "monor", fs, (0, 151, 251))
+                self.T(c[pl_len:], tx, yc, "monor", fs, base)
+            else:
+                self.T(c, tx, yc, "monor", fs, base)
+            self.T(detail[k], x + w - 10, yc, "ui", fs * 0.8, u["gut_on"] if r == 0 else u["gut"], "r")
+
+    def draw_minimap(self):
+        u, L = self.ui, self.L
+        mx, my = L.ed_x + L.ed_w - L.mm_w, L.ed_y
+        if (mx - self.ox) * self.k > self.TW:
+            return
+        rows = int(L.ed_h // 4)
+        start = max(0, self.idx - rows + 20)
+        key = (self.idx, int(self.typed) // 2, start)
+        if self.mm is None or self.mm[0] != key:
+            surf = pygame.Surface((L.mm_w, int(L.ed_h)), pygame.SRCALPHA)
+            for i in range(start, min(self.idx, start + rows) + 1):
+                y, x = (i - start) * 4, 14
+                rem = int(self.typed) if i == self.idx else len(self.code[i])
+                for text, col in self.tokens[i]:
+                    if rem <= 0 or x > L.mm_w - 8:
+                        break
+                    seg = min(len(text), rem)
+                    rem -= seg
+                    if text.strip():
+                        pygame.draw.rect(surf, (*col, 170), (x, y, max(1, min(seg * 2, L.mm_w - 8 - x)), 2))
+                    x += seg * 2
+            self.mm = (key, surf)
+        big = pygame.transform.scale(self.mm[1], (int(L.mm_w * self.k) + 1, int(L.ed_h * self.k) + 1))
+        self.target.blit(big, (int((mx - self.ox) * self.k), int((my - self.oy) * self.k)))
+        self.R(mx, my + max(0.0, self.scr - start) * 4, L.mm_w, L.vis * 4, (255, 255, 255), 14)
+
+    def draw_fx(self):
+        scr, W, H = self.screen, self.W, self.H
+        fs = clamp((self.zeff - 1.3) / 1.5, 0.0, 1.0)
+
+        # Light Streaks
+        if FX.get("streaks") and self.streak_img is not None and self.streaks:
+            for s in self.streaks[:]:
+                age = self.t - s["t0"]
+                if age > s["life"]:
+                    self.streaks.remove(s)
+                    continue
+                if fs > 0.05:
+                    img = self.streak_img
+                    img.set_alpha(int(math.sin(math.pi * age / s["life"]) * s["peak"] * fs * 0.85))
+                    scr.blit(img, (int(s["x"] + s["vx"] * age) - img.get_width() // 2, -int(H * 0.25)))
+
+        if self.glitch > 0 and H > 120:
+            for _ in range(2):
+                y = random.randint(0, H - 30)
+                hh = random.randint(4, 20)
+                strip = scr.subsurface((0, y, W, hh)).copy()
+                scr.blit(strip, (random.randint(-12, 12), y))
+
+        self.vig.set_alpha(int(55 + 90 * fs))
         scr.blit(self.vig, (0, 0))
         if self.scan is not None:
-            self.scan.set_alpha(random.randint(190, 255))
+            self.scan.set_alpha(90)
             scr.blit(self.scan, (0, 0))
-        if FX["aberration"]:
-            self.aberrate(self.punch * th["ab"])
+
+    def draw(self):
+        self.view()
+        bg = tuple(max(4, int(c * 0.45)) for c in self.ui["border"])
+        self.canvas.fill(bg)
+        self.target = self.canvas
+        self.TW, self.TH = self.CW, self.CH
+
+        self.draw_editor()
+        self.draw_sidebar()
+        self.draw_activity()
+        self.draw_tabs()
+        self.draw_crumbs()
+        self.draw_panel()
+        self.draw_status()
+        self.draw_suggest()
+        self.draw_title()
+        # Garis tepi jendela VS Code agar bentuk objek 3D terlihat tegas saat condong/miring
+        edge_col = tuple(min(255, c + 35) for c in self.ui["border"])
+        self.rect_o(0, 0, self.DW, DH, edge_col, 1.5)
+
+        project_3d_frame(self.canvas, self.screen, self.tilt, self.roll, bg)
+        self.draw_fx()
         pygame.display.flip()
 
-    def aberrate(self, amt):
-        sh = int(amt * 14)
-        if sh < 1:
-            return
-        scr = self.screen
-        base = scr.copy()
-        r, g, b = base.copy(), base.copy(), base.copy()
-        r.fill((255, 0, 0), special_flags=pygame.BLEND_RGB_MULT)
-        g.fill((0, 255, 0), special_flags=pygame.BLEND_RGB_MULT)
-        b.fill((0, 0, 255), special_flags=pygame.BLEND_RGB_MULT)
-        scr.fill((0, 0, 0))
-        scr.blit(r, (-sh, 0), special_flags=pygame.BLEND_RGB_ADD)
-        scr.blit(g, (0, 0), special_flags=pygame.BLEND_RGB_ADD)
-        scr.blit(b, (sh, 0), special_flags=pygame.BLEND_RGB_ADD)
-
-    # ---------- loop ----------
     def run(self):
         while True:
             dt = min(self.clock.tick(FPS) / 1000.0, 0.05)
@@ -1117,49 +2165,66 @@ class App:
                     if e.key == pygame.K_f:
                         self.fullscreen = not self.fullscreen
                         flags = pygame.FULLSCREEN if self.fullscreen else pygame.RESIZABLE
-                        self.screen = pygame.display.set_mode((0, 0) if self.fullscreen else WINDOW_SIZE, flags)
+                        self.screen = pygame.display.set_mode((0, 0) if self.fullscreen else self.win_size, flags)
                         self.on_resize()
             self.update(dt)
             self.draw()
 
 
-# ======================================================================
-#  CLI
-# ======================================================================
 def main():
     ap = argparse.ArgumentParser(
         prog="cine.py", formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Lirik sinematik bergaya kode. Baca lyrics.txt (LRC) + file musik.",
-        epilog="\n".join(["tipografi:"] + [f"  -typ {k}  {v['name']}" for k, v in THEMES.items()]))
-    ap.add_argument("-typ", "--typ", type=int, default=1, choices=sorted(THEMES), metavar="1-5",
-                    help="pilih tipografi 1-5 (default 1)")
-    ap.add_argument("-l", "--lyrics", help="path lirik (default: lyrics.txt)")
+        description="Lirik sinematik di dalam tampilan VS Code. Baca lirik.txt (LRC, per baris/kata) + file musik.",
+        epilog="\n".join(["bahasa + tema (-T):"] + [f"  -T {k}  {v['name']}" for k, v in THEMES.items()]))
+    ap.add_argument("-T", "-typ", "-type", "--type", "--typ", dest="typ", type=int, default=1,
+                    choices=sorted(THEMES), metavar="1-7", help="pilih bahasa + tema VS Code 1-7 (default 1)")
+    ap.add_argument("-l", "--lyrics", help="path lirik (default: lirik.txt / lyrics.txt)")
     ap.add_argument("-m", "--music", help="path musik (default: otomatis cari di folder)")
     ap.add_argument("-o", "--offset", type=float, default=0.0,
                     help="geser sinkron lirik dalam detik (+ = lebih cepat)")
     ap.add_argument("--no-loop", action="store_true", help="jangan ulang otomatis (default: looping terus)")
     ap.add_argument("--fullscreen", action="store_true", help="mulai fullscreen")
+    ap.add_argument("--portrait", action="store_true", help="jendela vertikal 540x960 (untuk TikTok/Reels)")
+    ap.add_argument("-R", "--ratio", choices=["landscape", "portrait"], default=None,
+                    help="rasio jendela: landscape (16:9) atau portrait (9:16)")
+    ap.add_argument("--size", metavar="WxH", help="ukuran jendela, contoh 1920x1080")
+    ap.add_argument("--no-fx", action="store_true", help="matikan efek (partikel, glitch)")
     args = ap.parse_args()
+
+    if args.ratio == "portrait" or args.portrait:
+        size = PORTRAIT_SIZE
+    else:
+        size = WINDOW_SIZE
+    if args.size:
+        try:
+            w, h = args.size.lower().split("x")
+            size = (max(320, int(w)), max(240, int(h)))
+        except ValueError:
+            sys.exit("--size harus berformat WxH, contoh 1280x720")
+    if args.no_fx:
+        for key in FX:
+            FX[key] = False
 
     lyr = find_lyrics(args.lyrics)
     if not lyr:
-        sys.exit("lyrics.txt tidak ditemukan. Taruh di folder yang sama dengan cine.py "
+        sys.exit("lirik.txt tidak ditemukan. Taruh di folder yang sama dengan cine.py "
                  "(format: [mm:ss.xx] teks) atau pakai  -l path/lirik.txt")
-    texts, times = parse_lyrics(lyr)
-    if not texts:
+    entries, timed = parse_lyrics(lyr)
+    if not entries:
         sys.exit(f"{lyr} kosong / tidak ada baris lirik yang terbaca.")
     music = find_music(args.music)
-    print(f"[LIRIK] {lyr}  ({len(texts)} baris, {'dengan' if times else 'TANPA'} timestamp)")
-    if music:
-        print(f"[MUSIK] {music}")
-    else:
-        print("[MUSIK] tidak ditemukan -> jalan tanpa suara (taruh music.mp3 atau pakai -m)")
-    if not times:
+    if args.music and not music:
+        print(f"[MUSIK] file tidak ditemukan: {args.music}")
+    n_word = sum(1 for e in entries if any(t is not None for _, t in e["tok"]))
+    print(f"[LIRIK] {lyr}  ({len(entries)} baris, {'dengan' if timed else 'TANPA'} timestamp"
+          f"{f', {n_word} baris dengan timestamp per kata' if n_word else ''})")
+    print(f"[MUSIK] {music}" if music else "[MUSIK] tidak ditemukan -> jalan tanpa suara (taruh musik.mp3 atau pakai -m)")
+    if not timed:
         print("[INFO] tanpa timestamp: baris diketik dengan kecepatan tetap.")
 
     th = THEMES[args.typ]
     try:
-        App(th, args.typ, texts, times, music, args.offset, not args.no_loop, args.fullscreen).run()
+        App(th, args.typ, entries, timed, music, args.offset, not args.no_loop, args.fullscreen, size).run()
     finally:
         pygame.quit()
 
